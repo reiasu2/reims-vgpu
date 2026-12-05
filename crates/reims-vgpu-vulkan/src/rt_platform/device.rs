@@ -2274,6 +2274,18 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         recorded_answer
     }
 
+    fn new_cache_transfer_queue(&self) -> Option<RtObj<RtQueue>> {
+        let call = crate::recorder::rec_call!("m2v.newCacheTransferQueue", self);
+        let queue = crate::recorder::run(|| {
+            Some(RtObj::new(RtQueue::new(
+                self.rt.new_host_batch_queue(),
+                self.clone_ref(),
+            )))
+        });
+        crate::recorder::rec_done!(call, queue);
+        queue
+    }
+
     /// No: rt copies no guest RAM by its host addresses.
     fn copies_guest_ram(&self) -> bool {
         false
@@ -3163,6 +3175,56 @@ mod tests {
     use super::*;
     use crate::core::platform::device::relaying_gaps;
     use crate::core::platform::values::{OptionSet, TextureDesc};
+
+    #[test]
+    fn a_cache_transfer_batch_publishes_its_bytes_to_a_waiting_queue() {
+        use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().expect("a Vulkan device");
+        let copies = device.new_cache_transfer_queue().expect("cache transfers");
+        let consumer = device.new_command_queue().expect("a guest queue");
+        let shared = || {
+            device
+                .new_buffer_of_length(OnFault::Return, 16, 0)
+                .unwrap()
+                .unwrap()
+        };
+        let (source, destination) = (shared(), shared());
+        let filled = device.rt().new_event().unwrap();
+        let done = device.rt().new_shared_event().unwrap();
+        let mut batch = Vec::new();
+        for value in 1..=3 {
+            let copy = copies.command_buffer(OnFault::Return).unwrap().unwrap();
+            let mut blit = copy.rt().blit_command_encoder().unwrap();
+            blit.fill_buffer(source.rt(), 0..16, value).unwrap();
+            blit.end_encoding();
+            copy.rt()
+                .encode_signal_event(&filled, u64::from(value))
+                .unwrap();
+            batch.push(copy);
+        }
+        let read = consumer.command_buffer(OnFault::Return).unwrap().unwrap();
+        read.rt().encode_wait_for_event(&filled, 3).unwrap();
+        let mut blit = read.rt().blit_command_encoder().unwrap();
+        blit.copy_from_buffer_to_buffer(source.rt(), 0, destination.rt(), 0, 16)
+            .unwrap();
+        blit.end_encoding();
+        read.rt().encode_signal_event(done.as_event(), 1).unwrap();
+        read.commit(OnFault::Return).unwrap();
+        for copy in batch {
+            copy.commit(OnFault::Return).unwrap();
+        }
+        assert!(
+            done.wait_until_signaled_value(1, std::time::Duration::from_secs(10))
+                .unwrap()
+        );
+        let at = destination.rt().contents().expect("shared storage");
+        // SAFETY: the GPU signal covers the final copy, the allocation is 16 bytes and kept
+        // alive by destination, and there are no further writers.
+        let bytes = unsafe { std::slice::from_raw_parts(at.as_ptr(), 16) };
+        assert_eq!(bytes, &[3; 16]);
+    }
 
     /// The options a device is opened with carry the helper's memory ceiling on this host, the
     /// one a memory breach is kept under.

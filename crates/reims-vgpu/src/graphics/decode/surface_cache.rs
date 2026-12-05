@@ -2634,10 +2634,9 @@ impl CarriedPages {
 
 /// The host's transfer queue, on which every copy runs, and the event its fills signal.
 struct Transfer<P: Platform> {
-    /// Unshared ([`new_command_queue_unshared`]): a present of a surface waits for its fill, and
-    /// a frame drawn from a cache for the fill before it ([`FillWait`]).
-    ///
-    /// [`new_command_queue_unshared`]: reims_vgpu_vulkan::core::platform::device::GpuDevice::new_command_queue_unshared
+    /// Private copy FIFO. A transaction can prepare all of its fills under the cache lock and
+    /// publish them in order after unlocking. Presents and consumers wait for their fill
+    /// ([`FillWait`]).
     queue: P::CommandQueue,
     /// The early copies behind writers that hold no video encoder
     /// ([`SurfaceCaches::early_copies`]), apart from the fills, so neither waits behind the
@@ -2659,7 +2658,7 @@ impl<P: Platform> Transfer<P> {
     /// A transfer queue and its event, its fills telling `hook`; `None` where the platform makes
     /// either not.
     fn new(device: &P::Device, hook: &Arc<OnceLock<FillHook>>) -> RaiseResult<Option<Self>> {
-        let Some(queue) = device.new_command_queue_unshared() else {
+        let Some(queue) = device.new_cache_transfer_queue() else {
             return Ok(None);
         };
         let Some(event) = device.new_event(ON)? else {

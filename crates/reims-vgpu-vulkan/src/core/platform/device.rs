@@ -320,6 +320,10 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// queue between command queues answers `new_command_queue`'s queue. Never nil-checked; a raise
     /// inside it dies at the call, as one inside `newCommandQueue` does.
     fn new_command_queue_unshared(&self) -> Option<P::CommandQueue>;
+    /// The private IOSurface copy FIFO. A cache transaction may record all its copies before
+    /// it can publish any of them. Allocating a command buffer here must not wait for a
+    /// previously recorded copy to retire. GPU execution still follows queue order.
+    fn new_cache_transfer_queue(&self) -> Option<P::CommandQueue>;
     /// No Metal counterpart: how many times the platform recovered the device's GPU so far, its
     /// lost device made again behind the same device object (the Vulkan platform's runtime makes
     /// a new `VkDevice`, `device-recovered`). The textures, pipelines and pooled buffers made

@@ -490,6 +490,11 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         }))
     }
 
+    fn new_cache_transfer_queue(&self) -> Option<<FakePlatform as Platform>::CommandQueue> {
+        // Fake queues allocate independent handles immediately.
+        self.new_command_queue_unshared()
+    }
+
     /// Unlogged, as the property the platform answers it from: [`World::copy_guest_ram`].
     ///
     /// [`World::copy_guest_ram`]: crate::core::testkit::objects::World::copy_guest_ram
