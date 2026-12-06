@@ -54,7 +54,12 @@ pub(super) fn sink(
     shown: &Arc<Shown>,
     presented: &Arc<Presented<RtPlatform>>,
 ) -> Option<Arc<dyn FrameSink>> {
-    let draw = ScanoutDraw::new(platform, region, shown, presented)?;
+    let mut draw = ScanoutDraw::new(platform, region, shown, presented)?;
+    let gpu = draw.device.facts();
+    // On Windows, Navi 31 (1002:744c, reported on a 7900 GRE) can lose the Vulkan
+    // device when the first desktop IOSurface is copied directly to the swapchain.
+    draw.sample_presented_surface =
+        cfg!(windows) && (gpu.vendor_id, gpu.device_id) == (0x1002, 0x744c);
     Some(Arc::new(RtScanoutSink {
         draw: Arc::new(draw),
         routed: AtomicBool::new(false),
