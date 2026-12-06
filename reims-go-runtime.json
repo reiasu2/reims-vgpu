@@ -1,5 +1,6 @@
 {
   "capabilities": [
+    "bundled-wire2-rollback-v1",
     "client-window-close",
     "display-fixed-mode",
     "nested-virt-nonfatal",
@@ -12,5 +13,14 @@
     "window-file-drop",
     "window-release-shortcut",
     "window-text-drop"
-  ]
+  ],
+  "wire2_component": {
+    "full_commit": "d9c9bbb7e87844d1a1981440c10e453c6eda56a9",
+    "sha256": {
+      "runtime": "256ac4fa482c3ea20623663d93a6b4cd97a0bceb58ad8ae68ca7653c3f0faf10",
+      "source": "f931c24311a43877b4102846c2434591da06536b5e140f3b0539e8ca55c5d232",
+      "msys2_source": "e7d8c2a46f170868d0a17cfc26c58a1ec86cc1e5166d25d2176f198691f879d3",
+      "manifest": "386d349f3571b22cd98edf473fdb4fd0d0678902bd088607000a5df8b677c18c"
+    }
+  }
 }
