@@ -1,0 +1,150 @@
+name: Windows Runtime Preview (Gitea)
+
+on:
+  push:
+    branches: [intel-vm-suspend]
+    paths-ignore:
+      - ".gitea/workflows/**"
+  workflow_dispatch:
+    inputs:
+      runtime_commit:
+        description: "Full Windows runtime commit (empty uses the current maintenance branch tip)"
+        required: false
+        type: string
+      resume_from:
+        description: "Retained Windows build run and attempt, for example 44-1"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitea-windows-runtime-preview
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  resolve:
+    runs-on: reims-linux-x64
+    timeout-minutes: 5
+    outputs:
+      runtime: ${{ steps.refs.outputs.runtime }}
+      packaging: ${{ steps.refs.outputs.packaging }}
+    steps:
+      - name: Resolve the exact Gitea inputs
+        id: refs
+        shell: bash
+        env:
+          REQUESTED_COMMIT: ${{ inputs.runtime_commit }}
+        run: |
+          set -euo pipefail
+          source_url="${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY.git"
+          runtime_ref=refs/heads/intel-vm-suspend
+          runtime_tip="$(git ls-remote --exit-code "$source_url" "$runtime_ref" | cut -f1)"
+          runtime="${REQUESTED_COMMIT:-$runtime_tip}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            runtime="$GITHUB_SHA"
+          fi
+          if [[ "$runtime" != "$runtime_tip" ]]; then
+            echo "The current Windows runtime tip is $runtime_tip; this run requested $runtime."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == "$runtime_ref" ]]; then
+            packaging="$(git ls-remote --exit-code "$source_url" refs/heads/master | cut -f1)"
+          else
+            packaging="$GITHUB_SHA"
+          fi
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ && "$packaging" =~ ^[0-9a-f]{40}$ ]]
+          printf 'runtime=%s\npackaging=%s\n' "$runtime" "$packaging" >> "$GITHUB_OUTPUT"
+          printf 'Runtime %s\nPackaging %s\n' "$runtime" "$packaging"
+
+  build:
+    needs: resolve
+    runs-on: reims-runtime-windows-x64
+    timeout-minutes: 120
+    env:
+      RUNTIME_COMMIT: ${{ needs.resolve.outputs.runtime }}
+      PACKAGING_COMMIT: ${{ needs.resolve.outputs.packaging }}
+      RESUME_FROM: ${{ inputs.resume_from }}
+    steps:
+      - name: Allocate a short Windows build directory
+        id: paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $volume = [IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath)
+          if ($volume -notmatch '^[A-Za-z]:\\$' -or
+              $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+              $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$') {
+            throw 'Could not identify the Windows runner volume and build attempt'
+          }
+          $root = Join-Path $volume "rr$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "BUILD_ROOT=$root" >> $env:GITHUB_ENV
+          "root=$($root.Replace('\', '/'))" >> $env:GITHUB_OUTPUT
+
+      - name: Check out the verified packaging commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $checkout = Join-Path $env:BUILD_ROOT 'packaging'
+          git init --quiet $checkout
+          git -C $checkout -c core.autocrlf=false fetch --quiet --depth=1 "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" $env:PACKAGING_COMMIT
+          git -C $checkout -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
+          if ((git -C $checkout rev-parse HEAD) -cne $env:PACKAGING_COMMIT) { throw 'Unexpected packaging checkout commit' }
+
+      - name: Build and verify the Windows runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:BUILD_ROOT 'packaging/packaging/windows-runtime/scripts/build-gitea-preview.ps1'
+          $options = @{
+            BuildRoot = $env:BUILD_ROOT
+            ServerUrl = $env:GITHUB_SERVER_URL
+            Repository = $env:GITHUB_REPOSITORY
+            RuntimeCommit = $env:RUNTIME_COMMIT
+            PackagingCommit = $env:PACKAGING_COMMIT
+          }
+          if ($env:RESUME_FROM) { $options.ResumeFrom = $env:RESUME_FROM }
+          & $build @options
+
+      - name: Upload the verified preview and matching sources
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-runtime-${{ needs.resolve.outputs.runtime }}-alpha
+          path: ${{ steps.paths.outputs.root }}/releases/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Remove the build checkout
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:BUILD_ROOT) { return }
+          $volume = [IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath)
+          if ($volume -notmatch '^[A-Za-z]:\\$' -or
+              $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+              $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$') {
+            throw 'Could not validate the Windows runner volume and build attempt'
+          }
+          $expected = Join-Path $volume "rr$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ($env:BUILD_ROOT -cne $expected) { throw 'Unexpected runtime build directory' }
+          if (Test-Path -LiteralPath $expected) {
+            $owned = Get-Item -LiteralPath $expected -Force
+            $resolved = (Resolve-Path -LiteralPath $expected).ProviderPath
+            if (!$owned.PSIsContainer -or ($owned.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $resolved -cne $expected) {
+              throw 'Unexpected resolved runtime build directory'
+            }
+            if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and '${{ job.status }}' -eq 'failure') {
+              $packageStage = Join-Path $resolved ("pack-" + $env:RUNTIME_COMMIT.Substring(0, 7))
+              if ((Test-Path -LiteralPath $packageStage) -or (Test-Path -LiteralPath (Join-Path $resolved 'releases'))) {
+                Write-Host "Keeping the failed packaging checkout at $resolved for recovery."
+                return
+              }
+            }
+            Remove-Item -Recurse -Force -LiteralPath $resolved
+          }
