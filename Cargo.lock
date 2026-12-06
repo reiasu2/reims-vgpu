@@ -213,7 +213,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "metal2vulkan"
 version = "0.2.0"
-source = "git+https://github.com/reims-go/metal2vulkan?rev=8fd7fb5d9cf2df9164b121995b63187f95a3a191#8fd7fb5d9cf2df9164b121995b63187f95a3a191"
+source = "git+https://github.com/reims-go/metal2vulkan?rev=f8e92c74cc416c36dc54131feddb6bad140a3c37#f8e92c74cc416c36dc54131feddb6bad140a3c37"
 dependencies = [
  "ash",
  "metal2vulkan-air",
@@ -224,7 +224,7 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-air"
 version = "0.2.0"
-source = "git+https://github.com/reims-go/metal2vulkan?rev=8fd7fb5d9cf2df9164b121995b63187f95a3a191#8fd7fb5d9cf2df9164b121995b63187f95a3a191"
+source = "git+https://github.com/reims-go/metal2vulkan?rev=f8e92c74cc416c36dc54131feddb6bad140a3c37#f8e92c74cc416c36dc54131feddb6bad140a3c37"
 dependencies = [
  "sha2 0.11.1",
 ]
@@ -232,7 +232,7 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-runtime"
 version = "0.2.0"
-source = "git+https://github.com/reims-go/metal2vulkan?rev=8fd7fb5d9cf2df9164b121995b63187f95a3a191#8fd7fb5d9cf2df9164b121995b63187f95a3a191"
+source = "git+https://github.com/reims-go/metal2vulkan?rev=f8e92c74cc416c36dc54131feddb6bad140a3c37#f8e92c74cc416c36dc54131feddb6bad140a3c37"
 dependencies = [
  "ash",
  "libc",
