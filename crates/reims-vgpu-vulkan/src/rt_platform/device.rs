@@ -888,7 +888,61 @@ static METRICS_HIGHEST: crate::core::sync::Mutex<[u64; HIGHEST_METRICS]> =
 /// The counters of the device the process made last ([`open`]), which [`fold_metrics`] reads,
 /// with what it folded so far of each of their metrics, in [`folded_counts`]'s order, and how
 /// many of its over-copies' kinds it read ([`note_over_copy_kinds`]).
-type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize)>;
+type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize, VariantObserver)>;
+
+#[derive(Default)]
+struct VariantHistory {
+    next: u64,
+    slowest: Option<rt::VariantMake>,
+}
+
+pub(super) fn wait_span(waits: u32, began: u64, first_wait: u64, ended: u64) -> Option<u64> {
+    (waits > 0 && ended != 0)
+        .then(|| ended.saturating_sub(if first_wait == 0 { began } else { first_wait }))
+}
+
+impl VariantHistory {
+    fn observe(&mut self, makes: &[rt::VariantMake]) {
+        let span = |m: &rt::VariantMake| wait_span(m.waits, m.began, m.first_wait, m.ended);
+        for make in makes {
+            self.next = make.number + 1;
+            if let Some(ns) = span(make)
+                && Some(ns) > self.slowest.as_ref().and_then(span)
+            {
+                self.slowest = Some(*make);
+            }
+        }
+    }
+
+    fn summary(&self, mut recent: Vec<rt::VariantMake>) -> Vec<rt::VariantMake> {
+        recent.retain(|m| m.waits > 0 && m.ended != 0);
+        if let Some(slowest) = self.slowest
+            && !recent.iter().any(|m| m.number == slowest.number)
+        {
+            recent.insert(0, slowest);
+        }
+        recent
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct VariantObserver {
+    counters: rt::Counters,
+    history: Arc<crate::core::sync::Mutex<VariantHistory>>,
+}
+
+impl VariantObserver {
+    pub(super) fn poll(&self) {
+        let mut history = self.history.lock();
+        let makes = self.counters.variant_makes(history.next);
+        history.observe(&makes);
+    }
+}
+
+// Creation order supplies a session-local device number even if Vulkan reuses a handle.
+static PREVIOUS_VARIANTS: crate::core::sync::Mutex<
+    Vec<Arc<crate::core::sync::Mutex<VariantHistory>>>,
+> = crate::core::sync::Mutex::new(Vec::new());
 
 /// The process's [`Folding`], once a device is made.
 static COUNTERS: crate::core::sync::Mutex<Folding> = crate::core::sync::Mutex::new(None);
@@ -923,7 +977,7 @@ pub fn fold_metrics() {
     super::compute::fold_dispatches();
     let (metrics, gauges, kinds) = {
         let mut latest = COUNTERS.lock();
-        let Some((counters, folded, read)) = latest.as_mut() else {
+        let Some((counters, folded, read, _)) = latest.as_mut() else {
             return;
         };
         let metrics = counters.metrics();
@@ -1018,19 +1072,26 @@ fn raise_to<const N: usize>(highest: &mut [u64; N], now: [(&'static str, u64); N
 /// ([`note_highest_metrics`], [`note_gauges`]) and its over-copies' kinds read
 /// ([`note_over_copy_kinds`]), so that the counts line keeps its totals after a let-go
 /// (`RtPlatform::let_go_of_device`) and adds the new device's.
-fn follow(counters: rt::Counters) {
+fn follow(counters: rt::Counters) -> VariantObserver {
     let mut latest = COUNTERS.lock();
     let mut kinds = Vec::new();
-    if let Some((before, folded, read)) = latest.as_mut() {
+    if let Some((before, folded, read, observer)) = latest.as_mut() {
+        observer.poll();
+        PREVIOUS_VARIANTS.lock().push(observer.history.clone());
         let metrics = before.metrics();
         fold(folded, folded_counts(&metrics));
         note_highest_metrics(&metrics);
         note_gauges(&before.gauges());
         kinds = unread_kinds(before, read);
     }
-    *latest = Some((counters, [0; FOLDED_METRICS], 0));
+    let observer = VariantObserver {
+        counters: counters.clone(),
+        history: Arc::default(),
+    };
+    *latest = Some((counters, [0; FOLDED_METRICS], 0, observer.clone()));
     drop(latest);
     note_over_copy_kinds(kinds);
+    observer
 }
 
 /// The over-copies' kinds `counters` names past the first `read` (`rt::Counters::over_copy_kinds`),
@@ -1303,6 +1364,31 @@ pub(super) fn gauges() -> Option<rt::Gauges> {
     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
 }
 
+fn device_waits(
+    previous: &[Arc<crate::core::sync::Mutex<VariantHistory>>],
+    current: Vec<rt::VariantMake>,
+) -> Vec<(usize, rt::VariantMake)> {
+    previous
+        .iter()
+        .enumerate()
+        .filter_map(|(device, h)| Some((device, h.lock().slowest?)))
+        .chain(current.into_iter().map(|m| (previous.len(), m)))
+        .collect()
+}
+
+pub(super) fn slow_variant_makes() -> Vec<(usize, rt::VariantMake)> {
+    let latest = COUNTERS.lock();
+    let Some((_, _, _, observer)) = latest.as_ref() else {
+        return Vec::new();
+    };
+    let previous = PREVIOUS_VARIANTS.lock();
+    let mut history = observer.history.lock();
+    let recent = observer.counters.variant_makes(0);
+    let unread = recent.partition_point(|m| m.number < history.next);
+    history.observe(&recent[unread..]);
+    device_waits(&previous, history.summary(recent))
+}
+
 /// rt's last ended makes of compute kernels' pipelines for a dispatch's variant, of the process's
 /// device, oldest first (`rt::Counters::variant_makes`, `super::overlap`); `None` before it is
 /// made.
@@ -1352,11 +1438,16 @@ static COPY_WORKERS: crate::core::sync::Mutex<
 
 #[cfg(windows)]
 pub(super) fn copy_worker(device: &rt::Device) -> std::sync::Weak<super::copied::CopyWorker> {
-    COPY_WORKERS.lock()[&device.raw().device.handle()].clone()
+    COPY_WORKERS
+        .lock()
+        .get(&device.raw().device.handle())
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// `id<MTLDevice>` on metal2vulkan-runtime: rt's device and what the platform read of it.
 pub struct RtDevice {
+    pub(super) variants: VariantObserver,
     #[cfg(windows)]
     copy_worker: Arc<super::copied::CopyWorker>,
     /// rt's device.
@@ -1617,7 +1708,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     let present_fences =
         fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
     // The process's latest device (the module's docs), the one before it folded first.
-    follow(device.counters());
+    let variants = follow(device.counters());
     // Its gauges in the log, where the log asks for them (`super::gauge_log`).
     super::gauge_log::start();
     let facts = facts(&device, floor, &uuid, page_size);
@@ -1695,6 +1786,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     let order = || Arc::clone(loss.flights());
     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
     Ok(RtObj::new(RtDevice {
+        variants,
         #[cfg(windows)]
         copy_worker: {
             let worker = Arc::new(super::copied::CopyWorker::new());
@@ -2462,6 +2554,8 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     /// completion comes after it merges nothing of the GPU's back into the guest's pages it
     /// copied (`super::copied`'s docs, "Not after a reset").
     fn reset_begins(&self) {
+        #[cfg(windows)]
+        self.copy_worker.close();
         self.loss.flights().reset_moves();
         self.stage_fills.suspend();
     }
@@ -2471,6 +2565,8 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     fn reset_ends(&self) {
         self.loss.flights().reset_moves();
         self.stage_fills.resume();
+        #[cfg(windows)]
+        self.copy_worker.resume();
     }
 
     /// Waits on its command buffers committed and not settled (`super::fault`'s `Flights`): each
@@ -3347,6 +3443,69 @@ mod tests {
     use super::*;
     use crate::core::platform::device::relaying_gaps;
     use crate::core::platform::values::{OptionSet, TextureDesc};
+
+    #[test]
+    fn diag_variant_number_zero_survives_eviction_and_device_switch() {
+        use crate::core::platform::resource::{ComputePipeline as _, Library as _};
+        let device = RtPlatform::new().system_default_device().unwrap();
+        let lib = device
+            .new_library(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/numbered_samplers.metallib"
+            )))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let kernel = lib
+            .new_function(OnFault::Return, "numbered_read")
+            .unwrap()
+            .unwrap();
+        let pipeline = device
+            .new_compute_pipeline_state_for_function(Some(&kernel))
+            .unwrap()
+            .unwrap();
+        pipeline.finish().unwrap();
+        let mut slow = device.rt().counters().variant_makes(0)[0];
+        assert_eq!(slow.number, 0);
+        slow.began = 100;
+        slow.first_wait = 120;
+        slow.ended = 200;
+        slow.waits = 1;
+        let mut previous = VariantHistory::default();
+        previous.observe(&[slow]);
+        assert_eq!(previous.summary(vec![slow]).len(), 1);
+        let mut ring = std::collections::VecDeque::new();
+        ring.push_back(slow);
+        for number in 1..=300 {
+            let mut make = slow;
+            make.number = number;
+            make.waits = 0;
+            make.first_wait = 0;
+            if ring.len() == 256 {
+                ring.pop_front();
+            }
+            ring.push_back(make);
+            previous.observe(&[make]);
+        }
+        assert_eq!(previous.next, 301);
+        let kept = previous.summary(ring.into());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].number, 0);
+        let mut new_slow = slow;
+        new_slow.ended = 250;
+        let mut current = VariantHistory::default();
+        current.observe(&[new_slow]);
+        let kept = device_waits(
+            &[Arc::new(crate::core::sync::Mutex::new(previous))],
+            current.summary(vec![new_slow]),
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|(d, m)| (*d, m.number, m.ended))
+                .collect::<Vec<_>>(),
+            [(0, 0, 200), (1, 0, 250)]
+        );
+    }
 
     #[test]
     fn a_cache_transfer_batch_publishes_its_bytes_to_a_waiting_queue() {

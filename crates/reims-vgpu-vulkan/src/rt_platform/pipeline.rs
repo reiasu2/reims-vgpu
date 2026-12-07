@@ -402,6 +402,7 @@ fn make(
     let started = trace::on().then(trace::now);
     let made =
         (device.rt()).new_compute_pipeline_state(descriptor, |samplers| taking.ids(samplers));
+    device.variants.poll();
     if let Some(started) = started {
         // rtcpso: the nanoseconds rt's make of the state took
         trace::event("rtcpso", &[trace::now().saturating_sub(started)]);
@@ -630,6 +631,7 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
         let state = &self.rt;
         let prepared =
             state.prepare_dispatch(args.dispatch, args.threads, &args.lengths, args.imageblock);
+        self.lease.device.variants.poll();
         if let Err(error) = prepared
             && let Some(stage) = stage_of(&error)
         {
@@ -661,7 +663,9 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
     /// here, a Vulkan one, as its text ([`finished`]): rt keeps nothing, and the state's first
     /// dispatch makes the pipeline again.
     fn finish(&self) -> Result<(), String> {
-        finished(self.rt.finish_pipeline())
+        let result = self.rt.finish_pipeline();
+        self.lease.device.variants.poll();
+        finished(result)
     }
 }
 

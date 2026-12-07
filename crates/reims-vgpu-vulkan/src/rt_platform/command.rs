@@ -901,7 +901,9 @@ impl RtCommandBuffer {
         match self.rt.compute_command_encoder(dispatch_type) {
             Ok(encoder) => {
                 let concurrent = dispatch_type == rt::DispatchType::Concurrent;
-                let (mark, kept) = (self.opened(), self.kept.clone());
+                let mark = self.opened();
+                let mut kept = self.kept.clone();
+                kept.6 = Some(self.device.variants.clone());
                 let fills = Arc::clone(self.device.stage_fills());
                 Some(RtObj::new(RtComputeEncoder::new(
                     encoder, mark, kept, concurrent, fills,
@@ -981,6 +983,7 @@ pub struct Kept(
     Failed,
     super::copied::Used,
     super::fault::Encoded,
+    Option<super::device::VariantObserver>,
 );
 
 /// The objects a command buffer keeps ([`Kept`]), by their identity, on the fixed hasher.
@@ -1026,6 +1029,11 @@ impl Kept {
 
     /// The copies of host pages it used, to sync at its commit and completion (`super::copied`).
     pub fn copies(&self) -> &super::copied::Used {
+        // Compute encoders visit this before each command, including endEncoding. Collect
+        // completed first-use makes even when one command buffer records hundreds of dispatches.
+        if let Some(observer) = &self.6 {
+            observer.poll();
+        }
         &self.4
     }
 
@@ -1047,7 +1055,13 @@ impl Kept {
             Use::Blitted => false,
             Use::Rendered | Use::BlittedInto => true,
         };
-        self.4.add(texture.copied(), writes);
+        if matches!(how, Use::Blitted) {
+            if let Some(copied) = texture.copied() {
+                self.4.unknown_blit(copied, false);
+            }
+        } else {
+            self.4.add(texture.copied(), writes);
+        }
     }
 
     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
@@ -1441,6 +1455,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                         card.returned(called + ns);
                     }
                 }
+                self.device.variants.poll();
                 if committed.is_err() {
                     if let Some(card) = &card {
                         card.refused();
