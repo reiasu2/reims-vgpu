@@ -335,14 +335,20 @@ Probe: `oracle_passes DEVICE features`.
 | raster-order-group pipeline | made (`areRasterOrderGroupsSupported` 1) | made (1) | made (1) |
 | `supportsTileShaders`, `supportsImageBlocks` (SPI) | 0, 0 | 0, 0 | 1, 1 |
 
-Our stack: metal2vulkan's runtime refuses a memoryless texture at its create (`Gap::MemorylessTexture`,
-at pin 208360ab6d), so our device answers nil to it, counted under `rt-refused-gap`
-(`rt_platform/unbuilt.rs`, `rt_refused_texture_create`). The lane answers `isFramebufferReadSupported`
+Our stack: an x86-64 guest's bundle ends the process at a memoryless texture's descriptor with
+Metal's words, as both x86 GPUs do (`guest/bundle/src/RgfxTexture.mm`,
+`rgfxEndAtInvalidTextureDescriptor`), so none reaches the host. An arm64 guest, whose texture
+rules are an Apple GPU's, sends one, and metal2vulkan's runtime makes it, an image in device memory
+of its own as a Private texture's (from pin 19faf24364; before it, the runtime refused it,
+`Gap::MemorylessTexture`, and the device answered nil). Where it answers otherwise than Metal is
+in [accuracy-ledger.md](../accuracy-ledger.md), "What the platform has not built, and what rt
+refuses". One placed in a heap is made too, at any offset, taking none of the heap, as the M3's
+is. The lane answers `isFramebufferReadSupported`
 no to an x86-64 guest, as AMD does *(class 2: the Vulkan platform's fetch costs most)*, and the
 host GPU's answer to an arm64 guest, as the M3 does (`device_info.rs`, `lane_flags`). It answers
 `supportsTileShaders` and `supportsImageBlocks` no, as both x86 GPUs do (4ee4bcaf0). **Relaxation: none.** With no
 Apple family claimed, guests should ask for none of these; a guest that makes a memoryless
-texture ends on x86 and is answered nil by ours.
+texture ends on x86, and on arm64 is made by ours.
 
 ## Q6: hazard tracking
 
@@ -2073,7 +2079,7 @@ libforms2 and libforms3), as Metal's does: neither has a function to refuse here
 
 Values that leave a present argument's index undecided are refused too (12-03, a probe of
 `guest/bundle/tests/undecided_locations.metal`'s functions, compiled from source on the 5300M of
-macbook-pro-2019 under macOS 26.7.1 and on the M3 Max under macOS 27.0.1, the same 110 answers): an
+a 2019 MacBook Pro under macOS 26.7.1 and on the M3 Max under macOS 27.0.1, the same 110 answers): an
 index a required constant without a value gives, of a buffer, threadgroup memory, a texture, an
 array of textures or a sampler, of a kernel, a vertex or a fragment function, used or not (an
 optional constant read as an index was not probed; the bundle takes it the same way). Metal answers
@@ -2279,7 +2285,7 @@ unchanged. The M3 Max keeps the GPU's writes out under bit 24 and over read-only
 
 What our stack does, on every host: the rt platform makes read-only memory (a no-copy buffer or
 heap of bit 24, and pages the process maps read-only) over a copy of its pages whose GPU writes
-it drops, the pages written whole into the copy at each commit that uses it, so the CPU and the
+it drops, the pages written into the copy at each commit that uses it, so the CPU and the
 command buffers committed after a GPU write read the pages' bytes (accuracy-ledger.md,
 `read-only-pages-written`; `crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`, "Writes
 dropped"). Every GPU write into it completes, dropped: a kernel's and a blit's, as the M3 Max's
@@ -2376,7 +2382,7 @@ refusal; a blit into one from a buffer completes *(class 4: Metal stores them; t
 to metal2vulkan)*. Through an argument buffer the runtime refuses a write of every two-plane
 YCbCr texture, of 503, 507, 542 and 545, whose slot writes it stores, and of 500, whose slot
 writes it drops as Metal does, among them, ending the process at the dispatch *(class 4: the M3
-Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on ms01's Iris
+Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on an Iris
 Xe (ANV), m3-max-29517 and m3-max-29593, over
 textures made as the device makes them over a guest's surface plane
 (`gpu::ycbcr::plane_writes`). Only an arm64 guest reaches it: the x86 guests' bundle ends the

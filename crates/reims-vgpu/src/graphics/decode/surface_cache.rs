@@ -623,7 +623,6 @@ use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue, Co
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent as _};
 use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::SurfaceHandle;
 use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, MemoryFor, Texture as _};
 use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, NsRange};
@@ -3491,6 +3490,11 @@ enum Asked<P: Platform> {
         shapes: bool,
         /// The command buffer whose begin asked it ([`SurfaceCaches::asker`]).
         by: Option<Asker>,
+        /// Asked only by a use's [`RGFX_SURFACE_USE_REFILL`] ([`Refill::Fill`]), at the
+        /// generation the cache holds, while it held no command buffer's write: where a command
+        /// buffer it follows wrote the cache by the time it is made, which its walk may tell only
+        /// at its finish, it is not made and the cache is kept, as [`Refill::Kept`] keeps it.
+        refill: bool,
     },
     /// A copy out of the cache.
     Out(CopyOut<P>),
@@ -5088,7 +5092,10 @@ impl<P: Platform> SurfaceCaches<P> {
                 self.counts.refills += 1;
             }
             if waits {
-                self.defer_fill(device, block, u.cpu_gen);
+                // A refill alone is decided again as it is made ([`Asked::Fill`]'s `refill`): a
+                // command buffer it follows may write the cache in its walk.
+                let refill_only = !older && !host_wrote;
+                self.defer_fill_as(device, block, u.cpu_gen, refill_only);
             } else {
                 filled = self.fill(device, block, u.cpu_gen).map(|_| ());
             }
@@ -6716,6 +6723,18 @@ impl<P: Platform> SurfaceCaches<P> {
     /// whole use as under one lock, and waited for on the GPU by the uses counted after it. What
     /// it made, once it is.
     fn defer_fill(&mut self, device: &P::Device, block: u64, generation: u64) -> Arc<DeferredFill> {
+        self.defer_fill_as(device, block, generation, false)
+    }
+
+    /// [`Self::defer_fill`], `refill` where only a use's [`RGFX_SURFACE_USE_REFILL`] asks it
+    /// ([`Asked::Fill`]'s `refill`).
+    fn defer_fill_as(
+        &mut self,
+        device: &P::Device,
+        block: u64,
+        generation: u64,
+        refill: bool,
+    ) -> Arc<DeferredFill> {
         let held = self.will_hold(block).and_then(|(held, _)| held);
         let generation = held.map_or(generation, |held| held.max(generation));
         let filled = DeferredFill::new();
@@ -6725,6 +6744,7 @@ impl<P: Platform> SurfaceCaches<P> {
             filled: Arc::clone(&filled),
             shapes: false,
             by: self.asker.take(),
+            refill,
         };
         self.defer(device, block, false, fill);
         self.owes_none(block);
@@ -6746,6 +6766,7 @@ impl<P: Platform> SurfaceCaches<P> {
             filled: Arc::clone(&filled),
             shapes: true,
             by: self.asker.take(),
+            refill: false,
         };
         self.defer(device, block, false, fill);
         self.counts.shapes.fills_deferred += 1;
@@ -6819,10 +6840,23 @@ impl<P: Platform> SurfaceCaches<P> {
                 filled,
                 shapes,
                 by,
+                refill,
                 ..
             } => {
+                // A refill alone, where a command buffer it follows wrote the cache by now: the
+                // cache is kept, as a refill asked then would have kept it ([`Refill::Kept`]), and
+                // only the shapes that owe a fill are filled, as a use the refill kept would have
+                // asked; the buffer's dirty shapes, marked in that buffer's finish, keep its write.
+                let kept = refill && self.by_block.get(&block).is_some_and(|c| c.written);
+                if kept {
+                    self.counts.refills = self.counts.refills.saturating_sub(1);
+                    self.counts.refills_kept += 1;
+                    if let Some(cache) = self.by_block.get_mut(&block) {
+                        cache.changed = Changed::All;
+                    }
+                }
                 self.asker = by;
-                let made = match refusing(|| match shapes {
+                let made = match refusing(|| match shapes || kept {
                     true => self.fill_shapes(&device, block),
                     false => self.fill(&device, block, generation),
                 }) {
@@ -9074,13 +9108,6 @@ pub(crate) struct InPlaceAsk {
 /// the scroll's begins for 14 to 25 ms each; made outside it, none of the same scroll's begins
 /// took 2 ms or more for its caches (**measured** 2026-11-09, the same guest and host).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    windows,
-    expect(
-        dead_code,
-        reason = "Windows makes no exportable or dma-buf buffer: `make_laid` reads these on Unix"
-    )
-)]
 struct CacheMaker {
     /// Caches of surfaces of two planes are made exportable, for the host's video to import
     /// ([`Caches::set_exportable`]).
@@ -9164,7 +9191,6 @@ impl CacheMaker {
         // In the per-shape form the guest's textures over a video cache are views of its shapes'
         // images, its planes' in its surface where it takes one, and the buffer's memory, exported
         // as the host's video takes it, is made at its first use alone ("Deferred memory").
-        #[cfg(unix)]
         let video_made = |handle| match self.shaped {
             true => device.new_deferred_exportable_buffer_of_length(
                 ON,
@@ -9174,7 +9200,7 @@ impl CacheMaker {
                 handle,
             ),
             false => match handle {
-                SurfaceHandle::OpaqueFd => {
+                SurfaceHandle::Opaque => {
                     device.new_exportable_buffer_of_length(ON, length, STORAGE_PRIVATE, aligned)
                 }
                 SurfaceHandle::DmaBuf => device.new_dma_buf_buffer_of_length_padding_unobserved(
@@ -9185,9 +9211,8 @@ impl CacheMaker {
                 ),
             },
         };
-        #[cfg(unix)]
         if self.exportable && two_planes {
-            let made = video_made(SurfaceHandle::OpaqueFd)?;
+            let made = video_made(SurfaceHandle::Opaque)?;
             if let Some(cache) = made {
                 counts.exportable = true;
                 counts.aligned = aligned.is_some();
@@ -9195,7 +9220,6 @@ impl CacheMaker {
             }
             counts.unexportable = true;
         }
-        #[cfg(unix)]
         if self.dma_buf && two_planes {
             let made = video_made(SurfaceHandle::DmaBuf)?;
             if let Some(cache) = made {
@@ -11584,10 +11608,9 @@ impl<P: Platform> Caches<P> {
             .collect()
     }
 
-    /// Exports GPU buffer contents for deferred IOSurface device caches whose guest pages
-    /// are not named (`pages.is_none()`), flushing any dirty per-shape textures into the
-    /// cache's backing buffer first so VA-API decoded video frames and unattached WindowServer
-    /// surfaces survive suspend/resume intact.
+    /// Exports the GPU buffer bytes of the deferred IOSurface device caches whose guest pages are
+    /// not named (`pages.is_none()`), each dirty per-shape texture written into its cache's
+    /// buffer first, for a snapshot.
     pub(crate) fn export_unattached(
         &self,
         device: &P::Device,

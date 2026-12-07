@@ -10,6 +10,12 @@
 //!   content's lines, for its points and for a state's main pipeline its finish had not made
 //!   among them, and the longest since the device was made (rt keeps no longest of a period); its
 //!   waits for a lowering are left out;
+//! - its makes at encode, the translations a draw or dispatch waits for on its encoding thread
+//!   (all six kinds, made or refused), their count and time in all, and the longest since the
+//!   device was made;
+//! - its contents made for a 4:2:2 texture (`GBGR422`, `BGRG422`), also counted in the makes at
+//!   encode, the draws and dispatches that ran one, and the 4:2:2 textures alive now; left out
+//!   where none was made or ran and none lives, so a camera closed reads as none;
 //! - its `vkQueueSubmit2` calls, their count and time inside the driver in all, those longer than
 //!   100 ms, and the longest since the device was made; then the submit thread's waits for rt's
 //!   queue lock before them, their time in all and the longest since the device was made;
@@ -24,10 +30,16 @@
 //!   their bytes and the barriers that moved them home after it; heap textures' images moved out
 //!   of the undefined layout before a command that writes them, after another resource of their
 //!   heap may have written their bytes; the draws that read an attachment of their own pass in
-//!   place, through the attachment feedback loop, and the copies into the image's shadow such a
-//!   draw takes first on a device without the loop; the draws beyond a draw's own that a pipeline
+//!   place, through the attachment feedback loop, then those that read a colour attachment in
+//!   place on a device without the loop, through the input attachment the pass renders it as, and
+//!   the by-region barriers inside the pass before such reads after earlier draws Metal orders
+//!   before them (which count in the barriers too), and the copies into the image's shadow a
+//!   draw there that reads otherwise takes first; the draws beyond a draw's own that a pipeline
 //!   state whose fragment function writes `[[stencil]]` takes on a device without
-//!   `VK_EXT_shader_stencil_export`, one for each stencil bit and one for the depth; the acquires
+//!   `VK_EXT_shader_stencil_export`, one for each stencil bit and one for the depth; the
+//!   executions of indirect command buffers' commands that render encoders recorded, and the
+//!   commands their ranges named (a range in a buffer, which only the GPU reads, at the indirect
+//!   command buffer's size, the most it runs); the acquires
 //!   of another API's writes; the barriers rt recorded; the bytes its commits' copy-ins copied
 //!   from Managed buffers' bytes into their device copies; the releases of a texture or block an
 //!   unsent upload held, their bytes, and the sends of uploads they started; the sends of groups a
@@ -179,6 +191,15 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
         rose!(resolve_copy_bytes),
     );
     let staging = copied.saturating_sub(attachments + over + resolve);
+    let (chroma_contents, chroma_launches) = (rose!(chroma_contents), rose!(chroma_launches));
+    let chroma = if chroma_contents == 0 && chroma_launches == 0 && gauges.chroma_textures == 0 {
+        String::new()
+    } else {
+        format!(
+            "4:2:2 contents {chroma_contents}, launches {chroma_launches}, textures {}; ",
+            gauges.chroma_textures
+        )
+    };
     // What rose, and the gauges as they are, each by its field's name.
     macro_rules! rose_by_name {
         ($($field:ident),* $(,)?) => {
@@ -196,8 +217,12 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
         texture_clear_barriers,
         heap_moves,
         attachment_loop_reads,
+        attachment_in_place_reads,
+        in_pass_barriers,
         attachment_read_copies,
         stencil_bit_draws,
+        indirect_executions,
+        indirect_execution_commands,
         external_acquires,
         barriers,
         managed_bytes_captured,
@@ -232,7 +257,8 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
     format!(
         "rt: pipelines made {}, finished {} in {:.1} ms; first-use waits {} in {:.1} ms (variants \
          {} in {:.1} ms, lines {} in {:.1} ms, points {} in {:.1} ms, unfinished {} in {:.1} ms), \
-         the longest since the device was made {:.1} ms; \
+         the longest since the device was made {:.1} ms; makes at encode {} in {:.1} ms, the \
+         longest since the device was made {:.1} ms; {chroma}\
          submits {} in {:.1} ms ({} over 100 ms), the longest since the device was made {:.1} \
          ms; queue-lock waits {:.1} ms, the longest since the device was made {:.1} ms; own \
          command buffers {} in {:.1} ms on the GPU; bytes copied {copied}: staging {staging}, \
@@ -252,6 +278,9 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
         rose!(first_use_unfinished_waits),
         ms(rose!(first_use_unfinished_wait_nanos)),
         ms(now.first_use_wait_max_nanos),
+        rose!(translations_at_encode),
+        ms(rose!(translation_at_encode_nanos)),
+        ms(now.translation_at_encode_max_nanos),
         rose!(submissions),
         ms(rose!(submit_call_nanos)),
         rose!(submit_calls_over_100_ms),
@@ -311,6 +340,17 @@ mod tests {
         now.first_use_unfinished_waits = 1;
         now.first_use_unfinished_wait_nanos = 800_000;
         now.first_use_wait_max_nanos = 4_200_000;
+        before.translations_at_encode = 2;
+        before.translation_at_encode_nanos = 40_000_000;
+        // The longest is since the device was made: written as it is, not as a rise.
+        before.translation_at_encode_max_nanos = 30_000_000;
+        now.translations_at_encode = 2 + 3;
+        now.translation_at_encode_nanos = 40_000_000 + 61_200_000;
+        now.translation_at_encode_max_nanos = 38_400_000;
+        before.chroma_contents = 1;
+        before.chroma_launches = 10;
+        now.chroma_contents = 1 + 2;
+        now.chroma_launches = 10 + 45;
         before.submissions = 100;
         before.submit_call_nanos = 50_000_000;
         before.queue_lock_wait_nanos = 1_000_000;
@@ -345,9 +385,17 @@ mod tests {
         now.heap_moves = 2 + 5;
         before.attachment_loop_reads = 30;
         now.attachment_loop_reads = 30 + 14;
+        before.attachment_in_place_reads = 20;
+        now.attachment_in_place_reads = 20 + 11;
+        before.in_pass_barriers = 6;
+        now.in_pass_barriers = 6 + 3;
         now.attachment_read_copies = 1;
         before.stencil_bit_draws = 8;
         now.stencil_bit_draws = 8 + 16;
+        before.indirect_executions = 10;
+        now.indirect_executions = 10 + 4;
+        before.indirect_execution_commands = 300;
+        now.indirect_execution_commands = 300 + 96;
         now.external_acquires = 2;
         now.barriers = 40 + 9;
         now.managed_bytes_captured = 1_000_000 + 98_304;
@@ -381,19 +429,23 @@ mod tests {
         gauges.private_take_sparse_allocations = 1;
         gauges.surface_imports = 2;
         gauges.surface_import_bytes = 12_441_600;
+        gauges.chroma_textures = 1;
         assert_eq!(
             line(&before, &now, &gauges),
             "rt: pipelines made 3, finished 2 in 3.4 ms; first-use waits 3 in 7.5 ms (variants 2 \
              in 6.0 ms, lines 1 in 1.5 ms, points 1 in 0.5 ms, unfinished 1 in 0.8 ms), the \
-             longest since the device was made 4.2 ms; submits 60 \
+             longest since the device was made 4.2 ms; makes at encode 3 in 61.2 ms, the longest \
+             since the device was made 38.4 ms; 4:2:2 contents 2, launches 45, textures 1; \
+             submits 60 \
              in 312.5 ms (2 over 100 ms), the longest since the device was made 140.0 ms; \
              queue-lock waits 2.3 ms, the longest since the device was made 0.9 ms; own command \
              buffers 12 in 1.7 ms on the GPU; bytes copied 6720: staging 64, attachment reads 512, \
              over-copies 4096 (dma-buf 4000, pitch 96), resolve copies 2048; counted \
              texture_clears 2, \
              texture_clear_bytes 524288, texture_clear_barriers 1, heap_moves 5, \
-             attachment_loop_reads 14, attachment_read_copies 1, stencil_bit_draws 16, \
-             external_acquires 2, barriers 9, \
+             attachment_loop_reads 14, attachment_in_place_reads 11, in_pass_barriers 3, \
+             attachment_read_copies 1, stencil_bit_draws 16, indirect_executions 4, \
+             indirect_execution_commands 96, external_acquires 2, barriers 9, \
              managed_bytes_captured 98304, held_releases 3, held_release_bytes \
              16842752, held_release_starts 1, held_starts 6, held_start_gap_nanos 250000, \
              pipeline_creation_nanos 7250000, translation_nanos 3125000, untimed_command_buffers \
@@ -413,10 +465,19 @@ mod tests {
             "{part}"
         );
         assert!(
+            part.contains(
+                "the longest since the device was made 0.0 ms; makes at encode 0 in 0.0 ms, the \
+                 longest since the device was made 0.0 ms; submits 0 in"
+            ),
+            "{part}"
+        );
+        assert!(
             part.ends_with(
                 "over-copies 0, resolve copies 0; counted texture_clears 0, texture_clear_bytes 0, \
                  texture_clear_barriers 0, heap_moves 0, attachment_loop_reads 0, \
-                 attachment_read_copies 0, stencil_bit_draws 0, external_acquires 0, barriers 0, \
+                 attachment_in_place_reads 0, in_pass_barriers 0, attachment_read_copies 0, \
+                 stencil_bit_draws 0, indirect_executions 0, indirect_execution_commands 0, \
+                 external_acquires 0, barriers 0, \
                  managed_bytes_captured 0, held_releases 0, held_release_bytes 0, \
                  held_release_starts 0, held_starts 0, held_start_gap_nanos 0, \
                  pipeline_creation_nanos 0, translation_nanos 0, untimed_command_buffers 0, \
@@ -427,6 +488,51 @@ mod tests {
                  private_take_sparse_bytes 0, private_take_sparse_allocations 0, \
                  surface_imports 0, surface_import_bytes 0"
             ),
+            "{part}"
+        );
+    }
+
+    /// A part says the 4:2:2 textures' contents and launches where either rose, or the textures
+    /// where one lives, with 0 for the others; and leaves them out where none was made or ran and
+    /// none lives, as after a camera closes.
+    #[test]
+    fn an_rt_part_says_4_2_2_textures_only_where_one_was_made_ran_or_lives() {
+        let mut before = rt::Metrics::default();
+        before.chroma_contents = 4;
+        before.chroma_launches = 300;
+        let mut gauges = rt::Gauges::default();
+        let four_two_two = |part: &str| -> Option<String> {
+            let (_, rest) = part.split_once("; 4:2:2 ")?;
+            Some(rest.split_once("; ")?.0.to_owned())
+        };
+        let mut launched = before;
+        launched.chroma_launches += 60;
+        gauges.chroma_textures = 2;
+        let part = line(&before, &launched, &gauges);
+        assert_eq!(
+            four_two_two(&part).as_deref(),
+            Some("contents 0, launches 60, textures 2"),
+            "{part}"
+        );
+        let part = line(&launched, &launched, &gauges);
+        assert_eq!(
+            four_two_two(&part).as_deref(),
+            Some("contents 0, launches 0, textures 2"),
+            "{part}"
+        );
+        gauges.chroma_textures = 0;
+        let mut made = launched;
+        made.chroma_contents += 1;
+        let part = line(&launched, &made, &gauges);
+        assert_eq!(
+            four_two_two(&part).as_deref(),
+            Some("contents 1, launches 0, textures 0"),
+            "{part}"
+        );
+        let part = line(&made, &made, &gauges);
+        assert_eq!(four_two_two(&part), None, "{part}");
+        assert!(
+            part.contains("the longest since the device was made 0.0 ms; submits 0 in"),
             "{part}"
         );
     }

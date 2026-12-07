@@ -27,8 +27,13 @@
 #define RGFX_SURFACE_HOLD_HPP_
 
 #include "RgfxAskGate.hpp"
+#include "RgfxStopRequest.hpp"
 #include "RgfxUserClientABI.hpp"
 #include "reims_graphics_wire.h"
+
+#ifndef RGFX_GUEST_ARM64
+#define RGFX_GUEST_ARM64 0
+#endif
 
 #include <stdint.h>
 
@@ -38,12 +43,23 @@
 constexpr uint32_t kRgfxHoldWaitMs = 1;
 
 // The bits of FEATURES_EXT `offered` the kext takes in DRIVER_FEATURES_EXT: SURFACE_HOLD (bit 2),
-// with its word in the block's own part. Bit 1, the hold with its word in the block's header,
-// which hosts built before the word moved offer, is never taken, so such a host gives this kext
-// no hold.
-inline uint32_t rgfxDriverFeaturesExt(uint32_t offered)
+// with its word in the block's own part; DISPLAY_RATE (bit 3), with which each mode set tells
+// the host the mode's rate (ReimsGraphics::setScanout); DISPLAY_CONNECT (bit 4), the x86-64
+// kext alone, where BAR 5 maps `scanoutsBar` bytes, RGFX_SCANOUTS_SPAN or more: the device then
+// lists every display, each connected or not, and the displays after display 0 scan out in BAR 5
+// (RgfxDisplayTable.hpp, rgfxDisplayRoom); the arm64e kext never takes it, as an arm64 guest's
+// processes count its displays once (design.md, "Multiple displays"); and, the x86-64 kext
+// alone, STOP_REQUEST (bit 5, kRgfxStopRequestTaken), by which the host asks the guest to shut
+// down (RgfxStopRequest.hpp). Bit 1, the hold with its word in the block's header, which hosts
+// built before the word moved offer, is never taken, so such a host gives this kext no hold. A
+// host that offers no DISPLAY_RATE lists its screen's rate alone, and is told none.
+inline uint32_t rgfxDriverFeaturesExt(uint32_t offered, uint64_t scanoutsBar = 0)
 {
-	return offered & RGFX_FEATURE_EXT_SURFACE_HOLD;
+	uint32_t carried =
+	    RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EXT_DISPLAY_RATE | kRgfxStopRequestTaken;
+	if (!RGFX_GUEST_ARM64 && scanoutsBar >= RGFX_SCANOUTS_SPAN)
+		carried |= RGFX_FEATURE_EXT_DISPLAY_CONNECT;
+	return offered & carried;
 }
 
 // The kext's word the Features call answers (`kext`) with kRgfxKextFeatureAnsweredCreates where

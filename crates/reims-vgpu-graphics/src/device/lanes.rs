@@ -117,8 +117,8 @@
 //! contexts and blocks they were: with a thread of each lane's own, made as a job came to a lane
 //! with none and gone once the lane had had none for 1 s, every block's first `SURFACE_PAGES` made
 //! a thread, and so did every lane's job after a pause of a second, 345 threads in 30 s of a
-//! WindowServer probe (car 12's B1, msi RTX 5080 host; measured). A thread is never refused to a
-//! lane with a job, so the waits still end.
+//! WindowServer probe (car 12's B1, an RTX 5080 Laptop host; measured). A thread is never refused
+//! to a lane with a job, so the waits still end.
 //!
 //! **A command buffer's thread.** A queue's thread that waits at the gate for its context's lane
 //! carries out the lane's front job itself where the lane carries none out ([`Lanes::help`]): one
@@ -135,11 +135,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 use zerocopy::FromBytes;
 
 use super::backlog::{Whose, whose};
+use crate::clock::now_ns;
 #[cfg(doc)]
 use crate::keep::KEEP;
 use crate::keep::Keep;
@@ -1024,28 +1026,39 @@ impl Lanes {
         self.moved.notify_all();
     }
 
-    /// Waits until no lane carries out a job taken before reset count `epoch`, or the device ends.
-    pub(super) fn wait_begun(&self, epoch: u64) {
-        let mut state = self.state.lock();
-        while !state.ended
-            && (state.lanes.values())
-                .any(|lane| lane.running.is_some_and(|note| note.epoch != epoch))
-        {
-            self.moved.wait(&mut state);
-        }
+    /// Waits until no lane carries out a job taken before reset count `epoch`, or the device ends,
+    /// or, where given, until `by` on [`now_ns`]'s clock: false where `by` came first.
+    pub(super) fn wait_begun(&self, epoch: u64, by: Option<u64>) -> bool {
+        self.wait_until(by, |state| {
+            !(state.lanes.values()).any(|lane| lane.running.is_some_and(|note| note.epoch != epoch))
+        })
     }
 
-    /// Waits until no lane is running or has queued jobs (or the device ends).
-    pub(super) fn wait_idle(&self) {
+    /// Waits until no lane is running or has queued jobs, or the device ends, or, where given,
+    /// until `by` on [`now_ns`]'s clock: false where `by` came first.
+    pub(super) fn wait_idle(&self, by: Option<u64>) -> bool {
+        self.wait_until(by, |state| {
+            !(state.lanes.values()).any(|lane| lane.running.is_some() || !lane.jobs.is_empty())
+        })
+    }
+
+    /// Waits on [`Self::moved`] until `done` or the device's end, or, where given, until `by` on
+    /// [`now_ns`]'s clock: false where `by` came first with neither.
+    fn wait_until(&self, by: Option<u64>, done: impl Fn(&State) -> bool) -> bool {
         let mut state = self.state.lock();
-        while !state.ended
-            && state
-                .lanes
-                .values()
-                .any(|lane| lane.running.is_some() || !lane.jobs.is_empty())
-        {
-            self.moved.wait(&mut state);
+        while !state.ended && !done(&state) {
+            match by {
+                None => self.moved.wait(&mut state),
+                Some(by) => {
+                    let left = by.saturating_sub(now_ns());
+                    if left == 0 {
+                        return false;
+                    }
+                    self.moved.wait_for(&mut state, Duration::from_nanos(left));
+                }
+            }
         }
+        true
     }
 
     /// The device ended: the lanes' threads go at their next look, and so do those that wait for

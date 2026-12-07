@@ -42,6 +42,10 @@ const OWN_LEGACY_KEXTS: [&str; 3] = [
     "RgfxAppleGraphicsDeviceControlBridge.kext",
 ];
 
+/// Apple's NVRAM GUID: the section of NVRAM > Add and Delete whose variables are the Mac's,
+/// prev-lang:kbd among them (the installer's language).
+const APPLE_NVRAM: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
+
 /// The Mac an OpenCore image presents: its config.plist's PlatformInfo > Generic, which
 /// reims-util takes as `--model`, `--serial`, `--mlb`, `--uuid` and `--rom`.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +143,27 @@ impl Config {
             .and_then(|b| b.get("ShowPicker"))
             .and_then(plist::Value::as_boolean)
             == Some(true)
+    }
+
+    /// The installer's language the image sets, as NVRAM's prev-lang:kbd holds it (`en-US:0`,
+    /// `zh-Hans:252`), which starts the installer in that language rather than asking; None
+    /// where the image sets none, or sets an empty value, so the installer asks.
+    pub fn prev_lang(&self) -> Option<String> {
+        let data = self
+            .0
+            .get("NVRAM")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|n| n.get("Add"))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|a| a.get(APPLE_NVRAM))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|vars| vars.get("prev-lang:kbd"))
+            .and_then(plist::Value::as_data)?;
+        std::str::from_utf8(data)
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
     }
 
     /// PlatformInfo > Generic > ProcessorType, Apple's processor type OpenCore writes into the
@@ -758,7 +783,9 @@ impl Drop for PrebootInputDir {
 /// path, and either boots.
 /// It holds the kexts for the VM's graphics ([`reims_util::kext_args`]): on reims-vgpu's own
 /// device, the guest's that this reims-ctl carries. Existing preboot keyboard and tablet drivers
-/// and their input options are carried over. The VM keeps its OVMF: its variables hold
+/// and their input options are carried over. It keeps the installer's language the old image sets,
+/// where it sets one ([`Config::prev_lang`]), so a renewal changes neither the image's Mac nor its
+/// language. The VM keeps its OVMF: its variables hold
 /// its boot entries. The image is set in the VM's settings as they are once it is made, which
 /// `vm` becomes: others may be saved meanwhile. Returns what happened, and, where the old image
 /// loaded reims-vgpu's kexts on other graphics, what they left in the guest
@@ -789,6 +816,7 @@ pub fn renew(
         .context("read the old OpenCore image's preboot input")?;
     let staged = preboot.as_ref().map(PrebootInput::stage).transpose()?;
     let picker = show_picker.unwrap_or_else(|| config.shows_picker());
+    let prev_lang = config.prev_lang().unwrap_or_default();
     let image = vm.dir.join("opencore.qcow2");
     let new = vm.dir.join("opencore.new.qcow2");
     let dropped = holds_unused_guest_kexts(vm);
@@ -798,6 +826,7 @@ pub fn renew(
         &id,
         picker,
         &kexts,
+        &prev_lang,
         staged.as_ref().map(|dir| dir.0.as_path()),
         progress,
     )
@@ -1702,9 +1731,12 @@ pub(crate) mod tests {
         let mut vm = Vm::load(&dir).unwrap();
         // reims-util makes the image, and meanwhile the VM's memory is saved (reims-ctl set).
         let util = env.root.join("reims-util");
+        let argv = env.root.join("argv");
         let script = format!(
-            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\n\
+             while [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
              cat > '{toml}' <<'EOF'\n{config}\nEOF\necho '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+            argv = argv.display(),
             made = made.display(),
             toml = dir.join(crate::vm::CONFIG_FILE).display(),
             config = config(8192),
@@ -1723,6 +1755,9 @@ pub(crate) mod tests {
         assert_eq!(q.opencore, Path::new("opencore.qcow2"));
         assert_eq!(q.opencore_format, ImageFormat::Qcow2);
         assert_eq!(vm.config, saved.config);
+        // The old image sets no language, so the renewal sets none either.
+        let argv = std::fs::read_to_string(&argv).unwrap();
+        assert!(!argv.lines().any(|l| l == "--prev-lang"), "{argv}");
         // The image it replaced, the VM's own under another name, is gone.
         assert!(dir.join("opencore.qcow2").is_file());
         assert!(!dir.join("opencore.img").exists());
@@ -1796,6 +1831,62 @@ pub(crate) mod tests {
         );
         assert_eq!(bundle["Drivers"].as_array().unwrap().len(), 2);
         assert!(!old_path.exists());
+    }
+
+    /// A renewal keeps the installer's language the old image sets, so a VM created with one
+    /// keeps it, as it keeps the image's Mac.
+    #[test]
+    fn renew_keeps_the_installers_language() {
+        let env = crate::testenv::Env::new("renew-lang");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = env.root.join("made.img");
+        std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
+        // The old image sets one, as an image made with --prev-lang zh-Hans:252 does.
+        let old = plist("").replacen(
+            "</dict></plist>",
+            "<key>NVRAM</key><dict><key>Add</key><dict>\
+             <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict>\
+             <key>prev-lang:kbd</key><data>emgtSGFuczoyNTI=</data>\
+             </dict></dict></dict></dict></plist>",
+            1,
+        );
+        std::fs::write(dir.join("opencore.img"), image(old.as_bytes())).unwrap();
+        std::fs::write(
+            dir.join(crate::vm::CONFIG_FILE),
+            r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.img"
+            opencore_format = "raw"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            "#,
+        )
+        .unwrap();
+        let argv = env.root.join("argv");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\n\
+             while [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+             echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+            argv = argv.display(),
+            made = made.display()
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        let mut vm = Vm::load(&dir).unwrap();
+        renew(&mut vm, None, &mut |_| {}).unwrap();
+        let argv = std::fs::read_to_string(&argv).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        let at = argv
+            .iter()
+            .position(|l| *l == "--prev-lang")
+            .unwrap_or_else(|| panic!("{argv:?}"));
+        assert_eq!(argv.get(at + 1), Some(&"zh-Hans:252"), "{argv:?}");
     }
 
     /// The old image goes only where its path, resolved, names a file in the VM's directory
@@ -2346,7 +2437,8 @@ pub(crate) mod tests {
         image_of(&files)
     }
 
-    /// A VM on reims-vgpu in `dir` whose OpenCore image is `image`, in `format`.
+    /// A VM on reims-vgpu in `dir` whose OpenCore image is `image`, in `format`, its disk on NVMe
+    /// as a VM reims-ctl makes has it.
     pub(crate) fn on_reims_vgpu(dir: &Path, image: &[u8], format: ImageFormat) -> Vm {
         let (file, format) = match format {
             ImageFormat::Raw => ("opencore.img", "raw"),
@@ -2367,6 +2459,7 @@ pub(crate) mod tests {
             opencore_format = "{format}"
             firmware_code = "OVMF_CODE.fd"
             firmware_vars = "OVMF_VARS.fd"
+            disk_controller = "nvme"
             "#
         );
         std::fs::write(dir.join(crate::vm::CONFIG_FILE), config).unwrap();
@@ -2589,6 +2682,32 @@ pub(crate) mod tests {
         assert!(!with("").shows_picker());
         assert!(!with("<key>ShowPicker</key><false/>").shows_picker());
         assert!(with("<key>ShowPicker</key><true/>").shows_picker());
+    }
+
+    /// The installer's language is NVRAM's prev-lang:kbd, the Apple GUID's data; an image
+    /// without it, or with an empty value, leaves the installer to ask.
+    #[test]
+    fn the_installers_language_is_nvrams_prev_lang() {
+        let with = |vars: &str| {
+            let plist = format!(
+                "<plist><dict><key>NVRAM</key><dict><key>Add</key><dict>\
+                 <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict>{vars}</dict>\
+                 </dict></dict></dict></plist>"
+            );
+            Config::parse(plist.as_bytes()).unwrap().prev_lang()
+        };
+        let key = "<key>prev-lang:kbd</key>";
+        assert_eq!(
+            with(&format!("{key}<data>ZW4tVVM6MA==</data>")),
+            Some("en-US:0".into())
+        );
+        assert_eq!(
+            with(&format!("{key}<data>emgtSGFuczoyNTI=</data>")),
+            Some("zh-Hans:252".into())
+        );
+        assert_eq!(with(&format!("{key}<data></data>")), None);
+        assert_eq!(with(""), None);
+        assert_eq!(config("").prev_lang(), None);
     }
 
     /// [`plist`]'s config.plist with PlatformInfo > Generic > ProcessorType `value`, laid out as

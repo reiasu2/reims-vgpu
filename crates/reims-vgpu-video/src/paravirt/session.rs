@@ -57,6 +57,14 @@ pub trait Link: Send + Sync {
     /// (docs/conventions.md, "Each degradation is logged once per boot, then counted"). Nothing
     /// by default.
     fn count(&self, _code: &'static str) {}
+
+    /// Writes one event of the host's profiling trace, `kind` and its `values`, timed as it is
+    /// called: a diagnostic, which changes nothing the session does. The sessions' events: a
+    /// decoder's `vtdfrm frame value timescale`, a `dfrm` taken, its first sample's presentation
+    /// time; `vtdemt frame outcome`, its `Demt` about to be sent, 1 landed, 2 dropped, 3 failed;
+    /// an encoder's `vtefrm frame value timescale`, an `efrm` taken, its presentation time.
+    /// Nothing by default.
+    fn trace(&self, _kind: &'static str, _values: &[u64]) {}
 }
 
 /// The `rels` box that tells the guest the host holds these surfaces no longer: a big-endian size
@@ -106,6 +114,10 @@ pub(crate) struct Shared {
     /// tests' way into the instant a reply may come in.
     #[cfg(test)]
     at_timeout: Mutex<Option<AtTimeout>>,
+    /// The line its thread logged as it ended, where it logged one: the tests' view of its
+    /// counts.
+    #[cfg(test)]
+    end_line: Mutex<Option<String>>,
 }
 
 /// What a test runs as a request's wait ends with no answer ([`Shared`]'s `at_timeout`).
@@ -124,7 +136,21 @@ impl Shared {
             closed: AtomicBool::new(false),
             #[cfg(test)]
             at_timeout: Mutex::new(None),
+            #[cfg(test)]
+            end_line: Mutex::new(None),
         }
+    }
+
+    /// Keeps `line`, the one the session's thread logged as it ended, for the tests.
+    #[cfg(test)]
+    pub(crate) fn said_at_end(&self, line: String) {
+        *self.end_line.lock() = Some(line);
+    }
+
+    /// The line the session's thread logged as it ended, where it has ended and logged one.
+    #[cfg(test)]
+    pub(crate) fn end_line(&self) -> Option<String> {
+        self.end_line.lock().clone()
     }
 
     /// Sends `message` on the last link; false where there is none, the session is closed, or it
@@ -142,6 +168,15 @@ impl Shared {
         let link = self.link.lock().clone();
         if let Some(link) = link {
             link.count(code);
+        }
+    }
+
+    /// Writes one event of the host's trace on the last link, where there is one
+    /// ([`Link::trace`]).
+    pub(crate) fn trace(&self, kind: &'static str, values: &[u64]) {
+        let link = self.link.lock().clone();
+        if let Some(link) = link {
+            link.trace(kind, values);
         }
     }
 
@@ -359,6 +394,12 @@ impl Session {
             shared,
             ended,
         })
+    }
+
+    /// What the session's handle and its thread share: the tests' view of it.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
     }
 
     /// Ends the session as the device's reset does ([`Shared::close`]): its thread carries out

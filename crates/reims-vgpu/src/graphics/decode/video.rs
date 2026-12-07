@@ -74,14 +74,15 @@ use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryIdenti
 #[cfg(target_os = "linux")]
 use reims_vgpu_video::core::device_memory::{DmaBufError, SurfaceDmaBuf};
 use reims_vgpu_video::core::surfaces::{SurfaceError, SurfaceLayout};
-use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, OutputAlignment, SourceFrame, Stream};
+use reims_vgpu_video::paravirt::{
+    self, Encoder, EncoderConfig, OutputAlignment, SourceFrame, Stream,
+};
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
 use reims_vgpu_vulkan::core::platform::event::EventRef;
 use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::SurfaceMemory;
 use reims_vgpu_vulkan::core::platform::types::PixelFormatInfo;
 use reims_vgpu_vulkan::core::platform::values::PagesPlane;
@@ -280,14 +281,16 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
 /// at a time.
 pub trait GuestDecoder<P: Platform>: Send {
     /// Decodes `au`, NAL units in Annex-B form, after `parameter_sets` (Annex-B, where they
-    /// changed; else empty), into `output`, and returns once the picture is there: `Ok(true)`, or
-    /// `Ok(false)` for an access unit the stream's random access skips, `output` left as it was.
+    /// changed; else empty), into `output`, and returns once the picture is there:
+    /// [`paravirt::Decoded::Landed`] with what wrote it there, which the session counts, or
+    /// [`paravirt::Decoded::Skipped`] for an access unit the stream's random access skips,
+    /// `output` left as it was.
     fn decode(
         &mut self,
         parameter_sets: &[u8],
         au: &[u8],
         output: &GuestOutput<'_, P>,
-    ) -> Result<bool, reims_vgpu_video::core::backend::BackendError>;
+    ) -> Result<paravirt::Decoded, reims_vgpu_video::core::backend::BackendError>;
 
     /// Whether the device's GPU writes its 4:4:4 pictures into the surface, through a buffer of
     /// the device's over the surface's pages ([`GuestOutput::buffer`]), which its caller then
@@ -319,7 +322,7 @@ pub trait GuestDecoder<P: Platform>: Send {
         au: &[u8],
         output: &GuestOutput<'_, P>,
         region: [u32; 4],
-    ) -> Result<bool, VideoError> {
+    ) -> Result<paravirt::Decoded, VideoError> {
         let _ = (parameter_sets, au, output, region);
         Err(VideoError::Unsupported(
             "the arm lands no part of a picture".to_owned(),
@@ -739,7 +742,6 @@ pub struct VideoPlane<'a, P: Platform> {
     /// Where the plane's cache keeps its planes in a surface of the platform's
     /// ([`super::surface_cache`]'s `exported`) and the op is a decode that shows them whole: the
     /// plane there, which the picture lands in rather than the buffer.
-    #[cfg(unix)]
     pub surface: Option<SurfaceTarget<P>>,
     /// Where the plane's cache keeps its planes over Direct3D 11 textures
     /// (`graphics::drawn`) and the op is a decode that shows them whole: the plane there, which
@@ -751,7 +753,6 @@ pub struct VideoPlane<'a, P: Platform> {
 /// One plane of a video cache's surface, as a decode's picture lands in it
 /// ([`VideoPlane::surface`]): the surface's memory, which the host's video imports, the plane's
 /// image, and where the plane lies in the memory.
-#[cfg(unix)]
 pub struct SurfaceTarget<P: Platform> {
     /// The memory the surface's planes lie in.
     pub memory: Arc<dyn SurfaceMemory>,
@@ -777,7 +778,6 @@ pub struct SurfaceTarget<P: Platform> {
     pub zeros: bool,
 }
 
-#[cfg(unix)]
 impl<P: Platform> SurfaceTarget<P> {
     /// Another target of the same plane.
     pub fn clone_ref(&self) -> Self {
@@ -860,7 +860,7 @@ pub struct VideoEncode<'a, P: Platform> {
 
 /// A block of the region as the host's video devices take memory ([`PlanePages`]): its bytes in
 /// the region's mapping, which stays mapped while the region lives, held by the host view, and
-/// the block's life, which its `BLOCK_RELEASE` ends ([`GraphicsDecoder::block_released`]).
+/// the block's life, which its `BLOCK_RELEASE` ends ([`GraphicsDecoder::block_released_keeping`]).
 struct RegionMemory {
     identity: MemoryIdentity,
     /// The block's first byte's host address.
@@ -1391,18 +1391,18 @@ impl<P: Platform> GraphicsDecoder<P> {
             let laid = self.surface_caches.repitched(cache?)?;
             Some((laid.rows_from(place.in_surface.0, place.in_surface.1)).unwrap_or(place.height))
         };
-        #[cfg(unix)]
         let [luma_surface, chroma_surface] = match luma_cache.filter(|_| whole) {
             Some(block) => (self.surface_caches.surface_targets(block))
                 .map_or([None, None], |targets| targets.map(Some)),
             None => [None, None],
         };
         #[cfg(windows)]
-        let [luma_drawn, chroma_drawn] = match luma_cache.filter(|_| whole) {
-            Some(block) => (self.surface_caches.drawn_targets(block))
-                .map_or([None, None], |targets| targets.map(Some)),
-            None => [None, None],
-        };
+        let [luma_drawn, chroma_drawn] =
+            match luma_cache.filter(|_| whole && luma_surface.is_none()) {
+                Some(block) => (self.surface_caches.drawn_targets(block))
+                    .map_or([None, None], |targets| targets.map(Some)),
+                None => [None, None],
+            };
         // An encode of both planes whole, in one cache, reads its surface's planes where the
         // cache answers them, after the waits ([`super::surface_cache::Caches::encode_planes`]).
         let encoded_whole = !decode
@@ -1418,7 +1418,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         #[cfg(unix)]
         let landed_apart = luma_surface.is_some();
         #[cfg(windows)]
-        let landed_apart = luma_drawn.is_some();
+        let landed_apart = luma_surface.is_some() || luma_drawn.is_some();
         if landing_apart && !landed_apart {
             made(luma_plane)?;
             made(chroma_plane)?;
@@ -1444,7 +1444,6 @@ impl<P: Platform> GraphicsDecoder<P> {
             cache: cache.and_then(|block| self.surface_caches.identity(block)),
             rows_room: rows_room(&place, cache),
             image: None,
-            #[cfg(unix)]
             surface: None,
             #[cfg(windows)]
             drawn: None,
@@ -1465,11 +1464,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         #[cfg(windows)]
         Ok((
             VideoPlane {
+                surface: luma_surface,
                 drawn: luma_drawn,
                 image: luma_image,
                 ..plane(luma_place, luma, luma_cache)
             },
             VideoPlane {
+                surface: chroma_surface,
                 drawn: chroma_drawn,
                 image: chroma_image,
                 ..plane(chroma_place, chroma, chroma_cache)

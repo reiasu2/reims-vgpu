@@ -1,7 +1,7 @@
 # The host's video arms
 
-The reims-graphics device's video runs on one of the host's arms: NVDEC or VA-API on Linux,
-VA-API on Windows, and VideoToolbox's hardware decoders and encoders on a Mac host
+The reims-graphics device's video runs on one of the host's arms: NVDEC or VA-API on Linux and
+Windows, and VideoToolbox's hardware decoders and encoders on a Mac host
 ([devices.md](devices.md), "Which hardware"). This file is how they are put together: the
 crate, the traits between them, and how each is tested.
 
@@ -14,7 +14,7 @@ crate, the traits between them, and how each is tested.
 | `core` (`src/core.rs`) | What the arms share: the threads and clock the host gives them, their locks, a guest surface's memory as a device reaches it, and their bounded waits ([core.md](core.md)) |
 | `codec` (`src/codec.rs`) | The codecs above the hardware, in plain Rust: H.264's and HEVC's syntax, order counts and DPB over an `Accelerator` that decodes the slice data, AV1's OBUs, headers, tile groups and reference slots over one that decodes the tile data, VP9's superframes, frame headers and reference slots over one that decodes a frame's compressed header and tiles, and the encoders' portable half: settings, GOP, parameter sets, slice headers and configuration records |
 | `vaapi` (`src/vaapi.rs`, Linux and Windows) | VA-API through libva, loaded at run time: the decoders and encoders on the codec module, the import check and zero copy ([vaapi.md](vaapi.md)) |
-| `nvidia` (`src/nvidia.rs`, Linux) | NVDEC and NVENC over the CUDA driver API, loaded at run time: the decoder of whole access units and the encoder ([nvidia.md](nvidia.md)) |
+| `nvidia` (`src/nvidia.rs`, Linux and Windows) | NVDEC and NVENC over the CUDA driver API, loaded at run time: the decoder of whole access units and the encoder ([nvidia.md](nvidia.md)) |
 | `videotoolbox` (`src/videotoolbox.rs`, macOS) | VideoToolbox's hardware decoders and encoders on a Mac host, through hand-written bindings of VideoToolbox's, CoreMedia's, CoreVideo's, IOSurface's and CoreFoundation's C API: a session of an H.264 or HEVC stream that lands its pictures in IOSurfaces of VideoToolbox's pool laid out as the guest's buffer attributes ask, and the probe of what the host's hardware decodes (`hardware_offers`); a compression session of an H.264 or HEVC stream made with the properties the guest set, fed pixel buffers of its own pool, and the probe of what the host's hardware encodes (`encoder_offers`) |
 | `paravirt` (`src/paravirt.rs`) | VideoToolbox's paravirtual protocol, the host's side: the `vtpv` messages an arm64 guest's VideoToolbox sends through the device's `VT_MESSAGE` (the host lists an x86-64 guest no decoder or encoder: [devices.md](devices.md), "VideoToolbox's paravirtual path on x86-64 guests"), the decoder list and capabilities answered from the arm's decoders, the decoder sessions, each on a thread of its own over a backend that lands its pictures in the buffers the guest lends, and the encoder sessions, over a backend that encodes the source frames the guest lends (on VA-API, written by the GPU from a buffer over their pages into an input of the encoder's, memory of the runtime device's that the encoder's display imports, on NVENC into memory CUDA imported, which NVENC registers as input, on a Mac host into a pixel buffer of VideoToolbox's pool, else read through the host's view of the pages and uploaded or copied), whose samples the session emits ([design.md](../graphics-kext/design.md), "Decided", 17) |
 
@@ -54,9 +54,9 @@ reims-vgpu's `graphics` module holds the arms themselves: `graphics/nvidia.rs`,
 
 `graphics_video` (`graphics/video_choice.rs`) asks each arm in turn for the runtime device:
 NVIDIA's (NVDEC and NVENC), then VA-API. Each that declines says why in one line at info, and costs no more than
-asking: a GPU that is not NVIDIA's loads no CUDA. NVIDIA's is built on Linux alone, VA-API's on Linux
-and Windows. On macOS the one arm is VideoToolbox's, which declines where the host's hardware
-decodes none of the streams it would list; its encoders are those its hardware encodes a profile of.
+asking: a GPU that is not NVIDIA's loads no CUDA. Both are built on Linux and Windows. On macOS
+the one arm is VideoToolbox's, which declines where the host's hardware decodes none of the
+streams it would list; its encoders are those its hardware encodes a profile of.
 
 ## Tests
 
@@ -126,6 +126,27 @@ Max all 24 streams matched (potluck jobs m3-max-80026 and m3-max-80028). reims-v
 `graphics::videotoolbox` ignored test then lands a stream's pictures through the arm into a lent
 surface's pages, against VideoToolbox's own read back of each picture
 (m3-max-80012).
+
+`crates/reims-vgpu-video/tools/selfcheck.sh`: the self-checking stream, for a decode or a screen
+recording that no reference decode can be laid beside. Each picture carries its own frame number,
+in three bands of 14 bits and their complement, and what the rest of it should look like: flat
+cells whose levels change every eight frames at phases of their own, and stripes that move
+(the conformance crate's `selfcheck` module). A flat cell's colour is one whose RGB lies inside
+8-bit RGB under both the BT.709 and the BT.601 matrix, as a player shows the picture and a screen
+recording takes it back, so that neither clips it. `selfcheck.sh make` encodes them with the
+host's ffmpeg: H.264 High, HEVC Main and Main 10, VP9 and AV1, each whose encoder the host has, at
+1920x1080, 30 fps and 40 s by default, each tagged BT.709 at limited range. `selfcheck.sh judge` decodes a file with ffmpeg in
+software and judges each frame from its pixels: repeated, out of order, torn (its bands
+disagree), wrong (its cells are not its number's picture's: a stale reference, swapped chroma),
+green or partly green (a picture of zeros, as `rec-judge.py` measures it), unreadable, and the
+runs of numbers no frame showed (dropped). A decode is judged as a file, every frame once in
+order; a recording with `--recording`, the picture in its `--crop` region, where a picture held
+over several frames, and the frames before and after the stream, are no fault. `selfcheck.sh
+selftest`, in a job with no GPU, judges each codec's decode clean and each fault class called,
+each made from the H.264 stream by an ffmpeg filter, a recording made from it (60 fps, scaled
+into a larger screen, re-encoded) clean, and its decode shown in 8-bit RGB by BT.709 and by
+BT.601, taken back to 4:2:0 by BT.709 and re-encoded, clean, with a stale row of cells still
+called WRONG through that round trip.
 
 The encoders have no such suite, as no software reference gives a hardware encoder's bytes:
 `videotoolbox::encoder`'s ignored round trip encodes 30 frames at 1280x720 of each profile the

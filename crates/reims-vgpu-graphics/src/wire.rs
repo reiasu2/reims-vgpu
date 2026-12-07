@@ -61,6 +61,11 @@ pub const RGFX_MSIX_VECTORS: u32 = 1;
 /// every read answers 0: the page holds no register a process could reset or reconfigure the
 /// device with.
 pub const RGFX_PCI_BAR_DOORBELLS: u32 = 4;
+/// The BAR of the scanouts of displays 1 and up: 32-bit and prefetchable, over host memory the
+/// guest maps write-back, [`RGFX_SCANOUTS_SPAN`] bytes, on a device that offers
+/// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] and on no other. Its byte `x` is region offset
+/// [`RGFX_SCANOUTS_OFFSET`]` + x` in every message (the feature's doc).
+pub const RGFX_PCI_BAR_SCANOUTS: u32 = 5;
 /// The bytes of one doorbell page: 16 KiB, the largest page a guest maps (an arm64 guest's), so
 /// a process's mapping of its page reaches no other page.
 pub const RGFX_DOORBELL_PAGE_SIZE: u32 = 0x4000;
@@ -722,19 +727,21 @@ pub const RGFX_REG_POOL_LENGTH_HI: u32 = 0x050;
 /// the guest acts on nothing of it, so it needs no feature: a kext built before it never writes
 /// it, and a host then says nothing of the bundle.
 pub const RGFX_REG_GUEST_BUNDLE: u32 = 0x054;
-/// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take,
-/// but those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]): a guest
-/// that sees one of the others may send the messages it names, and the host carries out nothing
-/// else for a guest that does, so a guest that never reads it gets the wire it had before. It
-/// reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`] and [`RGFX_FEATURE_EXT_SURFACE_HOLD`] where the
-/// host offers them; 0 from a host older than it, as at any offset a host does not know. A write
-/// is ignored. Bit 1 is offered by no host: hosts built before the hold word left the block's
-/// header offered `SURFACE_HOLD` there, with the word in the header, and kexts built before it
-/// take it; a write of it takes nothing, so such a kext and this host, or this kext and such a
-/// host, take no hold.
+/// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take, but
+/// those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`]): a guest that sees one of
+/// the others may send the messages it names, and the host carries out nothing else for a guest
+/// that does, so a guest that never reads it gets the wire it had before. It reads
+/// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`], [`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`] and [`RGFX_FEATURE_EXT_STOP_REQUEST`] where the host offers
+/// them; 0 from a host older than it, as at any offset a host does not know. A write is ignored.
+/// Bit 1 is offered by no host: hosts built before the hold word left the block's header offered
+/// `SURFACE_HOLD` there, with the word in the header, and kexts built before it take it; a write of
+/// it takes nothing, so such a kext and this host, or this kext and such a host, take no hold.
 pub const RGFX_REG_FEATURES_EXT: u32 = 0x058;
 /// `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
-/// `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]). A write takes the
+/// `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`]). A write takes the
 /// bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
 /// As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
 /// ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
@@ -791,6 +798,60 @@ pub const RGFX_SURFACE_HOLD_RAISED: u32 = 1 << 0;
 /// The hold word's bit a read-write CPU lock sets beside [`RGFX_SURFACE_HOLD_RAISED`] while it
 /// waits ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]), which the host counts.
 pub const RGFX_SURFACE_HOLD_WAITED: u32 = 1 << 1;
+/// `FEATURES_EXT` bit 3, feature bit 67, `DISPLAY_RATE`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+/// - **Other rates.** A display whose host screen lists other refresh rates at its size (a
+///   borderless window's screen) offers its sizes again at those below the screen's own, after
+///   its modes at the screen's rate, each more than 0.5 Hz from the screen's rate and from the
+///   others (`display::offered_modes`), and tells the guest with `DISPLAY_CHANGED` when they
+///   change, as for a change of its size.
+/// - **The rate set.** Ring 0 carries [`RGFX_CMD_SET_DISPLAY_RATE`], the rate of the mode the
+///   guest set, which it sends after each `SET_SCANOUT` of a mode. The host paces the display's
+///   refreshes at that rate, its `VBLANK`s and the presents it answers at them among them, while
+///   the display offers a mode at that rate, and at its first mode's rate otherwise, at once
+///   when the display stops offering it.
+///
+/// A guest that does not take it is offered each size at the first mode's rate alone, and its
+/// display runs at that rate, as before. Every host offers it; the x86-64 and arm64e kexts take
+/// it.
+pub const RGFX_FEATURE_EXT_DISPLAY_RATE: u32 = 1 << 3;
+/// `FEATURES_EXT` bit 4, feature bit 68, `DISPLAY_CONNECT`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. The host offers it on a device whose displays are plugged in
+/// and out while it runs (`RvgGraphicsDeviceConfig`'s `connected_displays`), for an x86-64 guest
+/// alone. Where the guest took it beside [`RGFX_FEATURE_MULTI_DISPLAY`]:
+/// - **Connected or not.** The guest sees every display of the device, ids 0 to count - 1, from
+///   its start to its end, each connected or not: `DISPLAYS` lists each, its
+///   [`RgfxDisplayEntry`]'s `connected` 1 or 0, and a display not connected keeps the modes it
+///   was last told (those it would offer, where it never was). When the host plugs a display in
+///   or out, it tells the guest with `DISPLAY_CHANGED` of it, and the guest asks `GET_DISPLAYS`
+///   again. Display 0 is always connected. A command naming a display not connected is carried
+///   out as for a connected one, since the guest may send it before it learns of the change.
+/// - **The scanouts' BAR.** Display 0's scanout room is the whole of [`RGFX_SCANOUT_SPAN`] at
+///   [`RGFX_ALLOCATIONS_OFFSET`], as on a device of one display, and display `i` of 1 and up
+///   scans out in BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): its room is [`RGFX_SCANOUTS_ROOM`] bytes at
+///   region offset `RGFX_SCANOUTS_OFFSET + (i - 1) * RGFX_SCANOUTS_ROOM`. Every message names a
+///   byte of BAR 5 by region offset, its byte `x` as [`RGFX_SCANOUTS_OFFSET`]` + x`: a
+///   `SET_SCANOUT` of such a display, and the grant of its scanout's span to a context
+///   ([`RGFX_CMD_BLOCK_GRANT`]). So no room changes as displays are plugged in and out, and the
+///   accelerator kext's blocks keep the room they have on a device of one display.
+///
+/// A guest that does not take it, on a device that offers it, sees display 0 alone, connected,
+/// with the whole scanout span as its room, as on a device of one display, whatever it took of
+/// `MULTI_DISPLAY`; the host refuses every offset from [`RGFX_SCANOUTS_OFFSET`] it names, as past
+/// BAR 2's end. A reset clears the take. The x86-64 kext takes it where BAR 5 maps
+/// [`RGFX_SCANOUTS_SPAN`] bytes; the arm64e kext never does.
+pub const RGFX_FEATURE_EXT_DISPLAY_CONNECT: u32 = 1 << 4;
+
+/// `FEATURES_EXT` bit 5, feature bit 69, `STOP_REQUEST`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, the host may ask the guest to shut
+/// down with [`RGFX_EVT_STOP_REQUEST`] on the control completion ring. The guest's driver then
+/// publishes, once a boot, a service of its own that a launchd job of the guest matches, which
+/// runs macOS's own `/sbin/shutdown -h now`: the kernel shuts nothing down itself. The host posts
+/// a request at the next refresh of display 0 after its user asked for one, once; a reset clears
+/// the take and drops a request not yet posted, so no request reaches the guest's next boot. A
+/// guest that does not take it is never asked. Every host offers it; the x86-64 kext takes it,
+/// and the arm64e kext does not.
+pub const RGFX_FEATURE_EXT_STOP_REQUEST: u32 = 1 << 5;
 /// A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 /// and the accelerator registered for it.
 pub const RGFX_GUEST_BUNDLE_OURS: u32 = 1;
@@ -1056,6 +1117,9 @@ pub const RGFX_CMD_SCROLL_DEVICES: u32 = 11;
 /// Command `HIDDEN_PLACES` ([`RgfxHiddenPlaces`]), where the guest took
 /// [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
 pub const RGFX_CMD_HIDDEN_PLACES: u32 = 12;
+/// Command `SET_DISPLAY_RATE` ([`RgfxSetDisplayRate`]), where the guest took
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]: answered by [`RGFX_EVT_COMPLETE`].
+pub const RGFX_CMD_SET_DISPLAY_RATE: u32 = 13;
 /// Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 pub const RGFX_EVT_COMPLETE: u32 = 0x100;
 /// Event `DISPLAYS` ([`RgfxDisplays`]): `GET_DISPLAYS`'s answer, with its `seqno`.
@@ -1081,6 +1145,9 @@ pub const RGFX_EVT_SCROLL: u32 = 0x106;
 /// moved the guest's tablet while the guest hides its cursor, and the guest reports where its
 /// hidden cursor goes.
 pub const RGFX_EVT_POINTER_LOOK: u32 = 0x107;
+/// Event `STOP_REQUEST` ([`RgfxStopRequest`]), sent only to a guest that took
+/// [`RGFX_FEATURE_EXT_STOP_REQUEST`]: the host asks the guest to shut down.
+pub const RGFX_EVT_STOP_REQUEST: u32 = 0x108;
 
 /// `COMPLETE`'s status: the command was done.
 pub const RGFX_STATUS_OK: u32 = 0;
@@ -1132,6 +1199,19 @@ pub const RGFX_SCANOUT_ROOM_ALIGN: u64 = 0x1_0000;
 /// ([`RGFX_SCANOUT_ROOM_ALIGN`]) `height` times, as the guest's kexts and the option ROM lay
 /// their scanouts out.
 pub const RGFX_SCANOUT_STRIDE_ALIGN: u32 = 256;
+/// Where BAR 5, the scanouts of displays 1 and up ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), lies in
+/// the region's offsets: right past BAR 2's 1 GiB (`device::REGION_SIZE`), so that a message
+/// names any byte the device shows by one offset.
+pub const RGFX_SCANOUTS_OFFSET: u64 = 0x4000_0000;
+/// The size of BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): 256 MiB, which x86-64 macOS guests place below
+/// 4 GiB beside BAR 2 (measured on 11.7.11 and 26.7.2 under OVMF: at 0x8000_0000, BAR 2 at
+/// 0x4000_0000).
+pub const RGFX_SCANOUTS_SPAN: u64 = 0x1000_0000;
+/// Each scanout room of displays 1 and up in BAR 5 ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]):
+/// [`RGFX_SCANOUTS_SPAN`] split among the three, rounded down to a multiple of
+/// [`RGFX_SCANOUT_ROOM_ALIGN`], 85.3 MiB each, whatever the device's count: 6016 x 3384 fits,
+/// and 7680 x 4320 does not.
+pub const RGFX_SCANOUTS_ROOM: u64 = 0x555_0000;
 
 // ---------------------------------------------------------------------------
 // Stage 3: the Metal-call stream (docs/graphics-kext/design.md, "Stage 3 wire
@@ -1950,6 +2030,24 @@ pub struct RgfxSetDisplayPower {
     pub on: u32,
 }
 
+/// `SET_DISPLAY_RATE`: the mode the guest set on display `display` runs at `refresh_mhz`
+/// thousandths of a hertz, a rate of a mode the display offered it
+/// ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). The guest sends it after each `SET_SCANOUT` of a mode.
+/// The host paces the display's refreshes at that rate while the display offers a mode at it, and
+/// at its first mode's rate otherwise; a reset forgets it.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxSetDisplayRate {
+    /// [`RGFX_CMD_SET_DISPLAY_RATE`].
+    pub header: RgfxMsgHeader,
+    /// The display's id.
+    pub display: u32,
+    /// The rate of the mode set, in thousandths of a hertz.
+    pub refresh_mhz: u32,
+}
+
 /// `DISPLAY_BOUNDS`: display `display` lies at (`min_x`, `min_y`) up to (`max_x`, `max_y`), the
 /// corner past it, of the guest's desktop: WindowServer's global space, in points, where the
 /// guest arranged its displays (the x86-64 kext's framebuffer's `getBoundingRect`). The guest
@@ -2269,6 +2367,17 @@ pub struct RgfxDisplayChanged {
     pub reserved_14: u32,
 }
 
+/// `STOP_REQUEST`: the host asks the guest to shut down ([`RGFX_FEATURE_EXT_STOP_REQUEST`]). The
+/// header is the whole message.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxStopRequest {
+    /// [`RGFX_EVT_STOP_REQUEST`], `seqno` 0.
+    pub header: RgfxMsgHeader,
+}
+
 /// `SURFACE_HOLD_LOWERED`: the host lowered a cached surface's hold word that a lock waited on
 /// ([`RGFX_EVT_SURFACE_HOLD_LOWERED`]).
 #[repr(C)]
@@ -2511,8 +2620,10 @@ const _: () = {
     assert!(offset_of!(RgfxPointerMotion, buttons) == 28);
     assert!(size_of::<RgfxScrollDevices>() == 24);
     assert!(size_of::<RgfxHiddenPlaces>() == 24);
+    assert!(size_of::<RgfxSetDisplayRate>() == 24);
     assert!(size_of::<RgfxPointerLook>() == 24);
     assert!(offset_of!(RgfxPointerLook, display) == 16);
+    assert!(size_of::<RgfxStopRequest>() == 16);
     assert!(size_of::<RgfxScroll>() == 32);
     assert!(offset_of!(RgfxScroll, fine_up) == 24);
     assert!(size_of::<RgfxDisplayBounds>() == 40);
@@ -5445,8 +5556,8 @@ pub struct RgfxVideoEncodeCaps {
     /// The most consecutive B pictures an encode takes
     /// ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
     pub max_b_frames: u32,
-    /// `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`]. Zero from a host older
-    /// than these.
+    /// `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`],
+    /// [`RGFX_VIDEO_ENCODE_CAP_REORDERED`]. Zero from a host older than these.
     pub flags: u32,
     /// Zero.
     pub reserved_0c: u32,
@@ -5456,6 +5567,10 @@ pub struct RgfxVideoEncodeCaps {
 /// ([`RGFX_VIDEO_ENCODE_IN_PLACE`](crate::ops::video::RGFX_VIDEO_ENCODE_IN_PLACE)), a session of
 /// no B pictures.
 pub const RGFX_VIDEO_ENCODE_CAP_IN_PLACE: u32 = 1 << 0;
+
+/// [`RgfxVideoEncodeCaps::flags`]: the host takes frames in the order the guest codes them
+/// ([`RGFX_VIDEO_ENCODE_REORDERED`](crate::ops::video::RGFX_VIDEO_ENCODE_REORDERED)).
+pub const RGFX_VIDEO_ENCODE_CAP_REORDERED: u32 = 1 << 1;
 
 /// What the host's hardware takes of one decode codec beside its [`RgfxVideoCodecCaps`], by the
 /// same index ([`RgfxVideoCaps::decode`]): the bounds of a picture the host refuses, which the
@@ -6245,6 +6360,13 @@ const _: () = {
             <= RGFX_CONTROL_COMPLETE_OFFSET + RGFX_CONTROL_RING_SPAN
     );
     assert!(size_of::<RgfxVideoSessionCreate>() == 32);
+    // The scanouts' BAR: three rooms, each the BAR split among them in 64 KiB steps.
+    assert!(
+        RGFX_SCANOUTS_ROOM
+            == RGFX_SCANOUTS_SPAN / (RGFX_DISPLAYS_MAX as u64 - 1) / RGFX_SCANOUT_ROOM_ALIGN
+                * RGFX_SCANOUT_ROOM_ALIGN
+    );
+    assert!(RGFX_PCI_BAR_SCANOUTS > RGFX_PCI_BAR_DOORBELLS);
     // Pipeline creates and reflection.
     assert!(size_of::<RgfxFunctionConstant>() == 40);
     assert!(size_of::<RgfxColorAttachmentDesc>() == 40);

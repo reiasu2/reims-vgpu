@@ -1,0 +1,36 @@
+# The installer's branding: Reims OS's names, which the welcome page, the window's title and the
+# last page show, reims-vgpu's mark, and a slideshow of one page of plain text while it installs.
+# CachyOS's branding, which Calamares' settings named before, shows images in JPEG XL, which no
+# image plugin in this image reads: its slideshow stayed blank white.
+#
+# The mark is reims-vgpu.com's (its public/brand): the sidebar shows reims-vgpu-mark-512.png,
+# the mark as the site's header draws it on its dark theme, light on the sidebar's dark ground;
+# the welcome page and the window's icon show its icon, the mark on its dark plate, which reads
+# on the page's light ground (reims-vgpu-icon-512.png scaled to 256 pixels: the page shows an
+# image at its own size).
+---
+componentName:  reimsos
+welcomeStyleCalamares:   false
+welcomeExpandingLogo:   false
+windowExpanding:    normal
+windowSize: 1100px,520px
+windowPlacement: center
+sidebar: widget
+navigation: widget
+strings:
+    productName:         Reims OS
+    shortProductName:    Reims OS
+    versionedName:       Reims OS
+    shortVersionedName:  Reims OS
+    bootloaderEntryName: Reims OS
+images:
+    productLogo:         "reims-vgpu-mark-512.png"
+    productIcon:         "reims-vgpu-icon-256.png"
+    productWelcome:      "reims-vgpu-icon-256.png"
+style:
+   SidebarBackground:        "#1F2933"
+   SidebarText:              "#FFFFFF"
+   SidebarTextCurrent:       "#1F2933"
+   SidebarBackgroundCurrent: "#FFFFFF"
+slideshow:               "show.qml"
+slideshowAPI: 2

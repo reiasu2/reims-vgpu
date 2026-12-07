@@ -25,6 +25,10 @@
 #include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
 
+#include <map>
+#include <mutex>
+#include <utility>
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -66,6 +70,32 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	                        st.st_mtimespec.tv_nsec,              st.st_ctimespec.tv_sec,
 	                        st.st_ctimespec.tv_nsec };
 	return true;
+}
+
+// The most shadows a process keeps by file (keptShadows); past it the one first in the
+// map's order goes.
+constexpr size_t kRgfxShadowsKept = 64;
+
+// Metal's own library over the bytes of the file `file` the device `device` made before in this
+// process, kept by the file's identity: Core Image makes a context for each image it draws
+// (iconservicesagent, one for each icon), and each loads its kernel libraries again from the same
+// files (newLibraryWithURL:), whose shadows Metal would otherwise make, and hash, again each time.
+// The identity is the one the read was checked under before and after it, as
+// rgfxLibraryKeyOfFile keys the library itself, so the bytes are those the kept shadow was made
+// over. Never destroyed, as the keys of files are not: a library may be loaded on any thread
+// while the process exits.
+using RgfxShadowKey = std::pair<const void *, RgfxFileIdentity>;
+
+std::mutex &keptShadowsLock()
+{
+	static std::mutex &lock = *new std::mutex();
+	return lock;
+}
+
+std::map<RgfxShadowKey, id<MTLLibrary>> &keptShadows()
+{
+	static auto *kept = new std::map<RgfxShadowKey, id<MTLLibrary>>();
+	return *kept;
 }
 
 } // namespace
@@ -195,12 +225,50 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 // bytes, made by the base device class, whose extern functions Core Image's link reads.
 - (void)rgfxKeepSource:(dispatch_data_t)source ofLibrary:(id<MTLLibrary>)lib
 {
+	[self rgfxKeepSource:source ofLibrary:lib file:nullptr];
+}
+
+// As rgfxKeepSource:ofLibrary:, the bytes read from the file `file` (null for none): the shadow is
+// the one the device made before over the same file in this process, where it made one
+// (keptShadows), else made and kept, on every release: a shadow is only read (its functions, its
+// extern functions, its reflection and what it serializes), and the file's identity is the one
+// the library itself is kept by.
+- (void)rgfxKeepSource:(dispatch_data_t)source
+             ofLibrary:(id<MTLLibrary>)lib
+                  file:(const RgfxFileIdentity *)file
+{
 	if (![(id)lib isKindOfClass:[RgfxLibrary class]])
 		return;
 	__weak RgfxMetalDevice *weakSelf = self;
+	if (file == nullptr) {
+		[(RgfxLibrary *)lib rgfxSetSource:source
+		                      shadowMaker:^id<MTLLibrary>(dispatch_data_t bytes) {
+			                      return [weakSelf rgfxMetalLibraryWithData:bytes];
+		                      }];
+		return;
+	}
+	const RgfxShadowKey key{ (__bridge const void *)self, *file };
 	[(RgfxLibrary *)lib rgfxSetSource:source
 	                      shadowMaker:^id<MTLLibrary>(dispatch_data_t bytes) {
-		                      return [weakSelf rgfxMetalLibraryWithData:bytes];
+		                      {
+			                      std::lock_guard<std::mutex> hold(keptShadowsLock());
+			                      auto found = keptShadows().find(key);
+			                      if (found != keptShadows().end())
+				                      return found->second;
+		                      }
+		                      // Made with no lock held: Metal's make takes as long as it takes.
+		                      id<MTLLibrary> made = [weakSelf rgfxMetalLibraryWithData:bytes];
+		                      if (made == nil)
+			                      return made;
+		                      std::lock_guard<std::mutex> hold(keptShadowsLock());
+		                      auto &kept = keptShadows();
+		                      auto found = kept.find(key);
+		                      if (found != kept.end())
+			                      return found->second;
+		                      if (kept.size() >= kRgfxShadowsKept)
+			                      kept.erase(kept.begin());
+		                      kept.emplace(key, made);
+		                      return made;
 	                      }];
 }
 
@@ -416,7 +484,7 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	dispatch_data_t source = dispatch_data_create(data.bytes, data.length, nil, ^{
 		(void)data;
 	});
-	[self rgfxKeepSource:source ofLibrary:lib];
+	[self rgfxKeepSource:source ofLibrary:lib file:same ? &before : nullptr];
 	if ([(id)lib isKindOfClass:[RgfxLibrary class]])
 		[(RgfxLibrary *)lib rgfxSetMadeFromURL:url];
 	return lib;

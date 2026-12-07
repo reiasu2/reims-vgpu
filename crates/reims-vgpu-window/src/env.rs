@@ -6,6 +6,10 @@
 //! - `REIMS_VGPU_WINDOW_SCREENS`: a comma-separated list of host screen indices (spaces
 //!   allowed): display i opens on the screen the list's i-th entry names. One bad entry unsets
 //!   the whole list. Default: display i on screen i (`screens::pick_screen`).
+//! - `REIMS_VGPU_WINDOW_REFRESH_RATE`: a refresh rate in hertz, above 0 and at most 1000, such
+//!   as `60` or `59.94`: each window's display offers every size at that one rate alone, at most
+//!   its screen's (reims-vgpu-graphics' `Screen::fixed_rate`), titled or borderless. Default: the
+//!   screen's rates.
 //! - `REIMS_VGPU_WINDOW_IMPL`: on macOS, `sdl`, in any case, opens SDL3's window (`sdl`) in
 //!   place of AppKit's, in a build with the `macos-sdl` feature, on by default (one without it
 //!   logs that, and opens AppKit's). Default: AppKit's. Linux has SDL3's alone, and reads no
@@ -30,6 +34,10 @@ pub const BORDERLESS_VAR: &str = "REIMS_VGPU_WINDOW_BORDERLESS";
 pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
 /// The window implementation's variable (macOS).
 pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
+/// The set refresh rate's variable.
+pub const REFRESH_RATE_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_RATE";
+/// The highest refresh rate the variable takes, in hertz.
+pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
 /// The capture switch's variable.
 pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
 /// The fixed guest mode switch's variable.
@@ -43,7 +51,6 @@ const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_R
 
 /// Whether the window may grab the keyboard and lock the game pointer by default.
 pub const CAPTURE_DEFAULT: bool = true;
-
 /// What the variables say.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -53,6 +60,8 @@ pub struct Settings {
     pub screens: Vec<usize>,
     /// Which window a display opens on macOS.
     pub window_impl: WindowImpl,
+    /// The one refresh rate each display offers, in thousandths of a hertz; `None` when unset.
+    pub refresh_mhz: Option<u32>,
     /// Whether the window may grab the keyboard and lock the game pointer.
     pub capture: bool,
     /// Keep offering the configured guest resolution instead of following the window's pixels.
@@ -69,6 +78,7 @@ impl Default for Settings {
             borderless: false,
             screens: Vec::new(),
             window_impl: WindowImpl::AppKit,
+            refresh_mhz: None,
             capture: CAPTURE_DEFAULT,
             fixed_mode: false,
             release_keys: None,
@@ -103,6 +113,21 @@ pub fn parse(borderless: Option<&str>, screens: Option<&str>) -> Settings {
         screens: screens.and_then(parse_screens).unwrap_or_default(),
         ..Settings::default()
     }
+}
+
+/// A refresh rate in hertz, spaces aside, in thousandths of a hertz: `None` for one that is not
+/// a number above 0 and at most [`REFRESH_RATE_MAX_HZ`].
+pub fn parse_refresh_rate(value: Option<&str>) -> Option<u32> {
+    let hz = value?.trim().parse::<f64>().ok()?;
+    if !(hz.is_finite() && hz > 0.0 && hz <= REFRESH_RATE_MAX_HZ) {
+        return None;
+    }
+    #[expect(
+        clippy::as_conversions,
+        reason = "a rate above 0 and at most 1000 Hz, rounded to nearest: at most 1 000 000"
+    )]
+    let mhz = (hz * 1000.0).round() as u32;
+    (mhz > 0).then_some(mhz)
 }
 
 /// Whether a switch's value turns it on.
@@ -144,6 +169,7 @@ pub fn settings() -> &'static Settings {
         let (borderless, screens) = (var(BORDERLESS_VAR), var(SCREENS_VAR));
         Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+            refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
             fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
             release_keys: var(RELEASE_KEYS_VAR).or_else(|| var(PLUGIN_RELEASE_KEYS_VAR)),
@@ -190,6 +216,22 @@ mod tests {
                 Vec::<usize>::new(),
                 "{bad:?}"
             );
+        }
+    }
+
+    /// The refresh rate is a number of hertz above 0 and at most 1000, decimals and spaces
+    /// allowed; anything else is unset
+    #[test]
+    fn the_refresh_rate_is_a_positive_number_of_hertz() {
+        assert_eq!(parse_refresh_rate(Some("60")), Some(60_000));
+        assert_eq!(parse_refresh_rate(Some(" 120 ")), Some(120_000));
+        assert_eq!(parse_refresh_rate(Some("59.94")), Some(59_940));
+        assert_eq!(parse_refresh_rate(Some("1000")), Some(1_000_000));
+        assert_eq!(parse_refresh_rate(None), None);
+        for bad in [
+            "", "0", "-60", "0.0001", "1000.5", "nan", "inf", "60Hz", "sixty", "6O",
+        ] {
+            assert_eq!(parse_refresh_rate(Some(bad)), None, "{bad:?}");
         }
     }
 

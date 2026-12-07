@@ -33,7 +33,10 @@
 //!   for the next ones, and the textures' resolve images; then the live `VkDeviceMemory`
 //!   allocations, the imports, surface imports and exports among them, the live buffers and
 //!   textures, the resolve images, and the releases that wait for the command buffers committed
-//!   before them. A look at which none changed writes no line ([`Lines`]).
+//!   before them; then, on a device without the attachment feedback loop, where every pass
+//!   renders through a render pass object, and 0 on a device with it, the render pass objects
+//!   kept and the framebuffers of the passes in flight. A look at which none changed writes no
+//!   line ([`Lines`]).
 //! - **The completed handlers' line.** Each look that writes lines also writes the line of the
 //!   completed handlers that held rt's completion thread (`super::handler_times`), where it
 //!   changed since the line before, whether or not a device is made.
@@ -94,6 +97,8 @@ pub(crate) fn line(gauges: &rt::Gauges) -> String {
         textures,
         resolve_images,
         releases_waiting,
+        render_passes,
+        framebuffers,
     );
     let pairs: Vec<String> = (named.iter())
         .map(|(name, value)| format!("{name} {value}"))
@@ -257,6 +262,8 @@ mod tests {
         gauges.textures = 5;
         gauges.resolve_images = 1;
         gauges.releases_waiting = 2;
+        gauges.render_passes = 3;
+        gauges.framebuffers = 2;
         let expected = "rt gauges: private_allocation_bytes 33554432, private_idle_bytes 16777216, \
                         private_reserve_bytes 16777216, private_placed_bytes 8388608, \
                         private_buffer_bytes 1048576, texture_block_bytes 4194304, \
@@ -267,7 +274,8 @@ mod tests {
                         import_bytes 3145728, surface_import_bytes 0, \
                         preprocess_used_bytes 1179648, preprocess_idle_bytes 524288, \
                         resolve_image_bytes 3686400, blocks 6, imports 3, surface_imports 0, \
-                        exports 0, buffers 4, textures 5, resolve_images 1, releases_waiting 2";
+                        exports 0, buffers 4, textures 5, resolve_images 1, releases_waiting 2, \
+                        render_passes 3, framebuffers 2";
         assert_eq!(line(&gauges), expected);
 
         let mut lines = Lines::default();
@@ -276,7 +284,13 @@ mod tests {
         gauges.textures = 6;
         let changed = lines.next(&gauges).expect("a gauge changed");
         assert!(
-            changed.ends_with("buffers 4, textures 6, resolve_images 1, releases_waiting 2"),
+            changed.contains("buffers 4, textures 6, resolve_images 1, releases_waiting 2, "),
+            "{changed}"
+        );
+        gauges.framebuffers = 1;
+        let changed = lines.next(&gauges).expect("a gauge changed");
+        assert!(
+            changed.ends_with("releases_waiting 2, render_passes 3, framebuffers 1"),
             "{changed}"
         );
         let zeros = line(&rt::Gauges::default());

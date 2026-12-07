@@ -16,6 +16,7 @@
 #include "RgfxPipeColor.hpp"
 #include "RgfxPointerDevice.hpp"
 #include "RgfxRegionMapping.hpp"
+#include "RgfxStopRequest.hpp"
 #include "RgfxSurfaceHold.hpp"
 
 #include <IOKit/IOLib.h>
@@ -32,6 +33,8 @@
 #include "RgfxAccelTypes.hpp"
 #include "RgfxDisplayIdentity.hpp"
 #include "RgfxTrace.hpp"
+
+OSDefineMetaClassAndStructors(RgfxStopRequestService, IOService);
 
 #if defined(__x86_64__)
 #define super IOFramebuffer
@@ -1249,6 +1252,10 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 		// The host lowered a hold word a CPU lock waits on (RgfxSurfaceHold.hpp): its vector is
 		// the wake, as this pass's end wakes the waiting locks (RgfxAccelerator::queueInterrupt).
 		return;
+	case RGFX_EVT_STOP_REQUEST:
+		// The host asks the guest to shut down (RgfxStopRequest.hpp).
+		stopRequested();
+		return;
 	default:
 		// The creates' and queries' answers, a POOL_TAKE's POOL_BLOCK, a PRIVATE_TAKE's
 		// PRIVATE_BLOCK, and a VT_MESSAGE's VT_STATUS (RgfxVtService.hpp): each for the
@@ -1257,6 +1264,31 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 			answerLifecycle(type, seqno, payload, size);
 		return;
 	}
+}
+
+// The host asked the guest to shut down: the first request of a boot, where the kext took
+// STOP_REQUEST, publishes an RgfxStopRequestService under this framebuffer, display 0's, whose
+// rings the event came on; launchd then runs the job RgfxGate wrote, macOS's own
+// /sbin/shutdown -h now (RgfxStopRequest.hpp). On the work loop's thread, as every event is taken; registerService
+// matches on IOKit's own threads, so nothing here waits for launchd.
+void ReimsGraphics::stopRequested()
+{
+	if (!rgfxStopRequestPublishes(stopRequestTaken ? RGFX_FEATURE_EXT_STOP_REQUEST : 0,
+	                              stopRequestPublished))
+		return;
+	stopRequestPublished = true;
+	RgfxStopRequestService *nub = OSTypeAlloc(RgfxStopRequestService);
+	if (!nub || !nub->init() || !nub->attach(this)) {
+		IOLog("ReimsGraphics: the host asked the guest to shut down: no %s could be made\n",
+		      RGFX_STOP_REQUEST_CLASS);
+		if (nub)
+			nub->release();
+		return;
+	}
+	nub->registerService();
+	nub->release();
+	IOLog("ReimsGraphics: the host asked the guest to shut down: %s published\n",
+	      RGFX_STOP_REQUEST_CLASS);
 }
 
 // Display 0's, once its start is done: the guest's own mouse, where the host took
@@ -1502,6 +1534,9 @@ void ReimsGraphics::takeListing(const RgfxListedDisplay *listed, UInt32 n,
 	haveDisplay = true;
 	displayId = d.id;
 	connected = d.connected != 0;
+#if defined(__x86_64__)
+	roomWrites.listed(connected);
+#endif
 	const bool rescaled = d.scale != displayScale;
 	displayScale = d.scale;
 	const bool changed = modeSet.take(fresh, freshCount, freshPreferred) || rescaled;
@@ -1570,7 +1605,27 @@ UInt32 ReimsGraphics::strideFor(UInt32 width)
 // displays, this framebuffer's display's share of it (RgfxDisplayTable.hpp, rgfxDisplayRoom).
 RgfxRoom ReimsGraphics::scanoutRoom() const
 {
-	return rgfxDisplayRoom(regionSize, kCursorSlot, isHead() ? displayId : 0, drivenDisplays());
+	return rgfxDisplayRoom(regionSize, kCursorSlot, isHead() ? displayId : 0, drivenDisplays(),
+	                       displayConnectTaken);
+}
+
+IODeviceMemory *ReimsGraphics::roomMemory(UInt64 offset, UInt64 length) const
+{
+	if (offset >= RGFX_SCANOUTS_OFFSET)
+		return scanouts ? IODeviceMemory::withSubRange(scanouts, offset - RGFX_SCANOUTS_OFFSET,
+		                                               length)
+		                : nullptr;
+	return region ? IODeviceMemory::withSubRange(region, offset, length) : nullptr;
+}
+
+IOMemoryMap *ReimsGraphics::mapRoom(UInt64 offset, UInt64 length) const
+{
+	const bool tail = offset >= RGFX_SCANOUTS_OFFSET;
+	IODeviceMemory *of = tail ? scanouts : region;
+	if (!of)
+		return nullptr;
+	return of->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache,
+	                               tail ? offset - RGFX_SCANOUTS_OFFSET : offset, length);
 }
 
 UInt64 ReimsGraphics::scanoutLimit() const
@@ -1618,8 +1673,7 @@ bool ReimsGraphics::zeroScanoutRoom()
 	if (!region || !own.length)
 		return true;
 	const UInt64 made = mach_absolute_time();
-	IOMemoryMap *map = region->createMappingInTask(
-	    kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, own.offset, own.length);
+	IOMemoryMap *map = mapRoom(own.offset, own.length);
 	if (!map) {
 		IOLog("ReimsGraphics: display %u: the scanout's room was not zeroed: no mapping of it\n",
 		      displayId);
@@ -1651,6 +1705,18 @@ IOReturn ReimsGraphics::setScanout(const Mode &mode)
 	IOReturn r = command(RGFX_CMD_SET_SCANOUT, &s, sizeof(s));
 	if (r != kIOReturnSuccess)
 		return r;
+	// Where the host took DISPLAY_RATE, it lists each size again at its screen's other rates, and
+	// runs the display's refreshes at the rate of the mode set; a host that did not lists one rate.
+	if (displayRateTaken) {
+		RgfxSetDisplayRate rate = {};
+		rate.display = displayId;
+		rate.refresh_mhz = mode.refreshMhz;
+		const IOReturn rr = command(RGFX_CMD_SET_DISPLAY_RATE, &rate, sizeof(rate));
+		if (rr != kIOReturnSuccess)
+			IOLog("ReimsGraphics: display %u: the rate %u.%03u Hz not set (0x%x): its refreshes "
+			      "keep the rate before\n",
+			      displayId, mode.refreshMhz / 1000, mode.refreshMhz % 1000, rr);
+	}
 	const UInt64 span = static_cast<UInt64>(stride) * mode.height;
 	IOLockLock(stateLock);
 	modeSet.set(mode);
@@ -1746,19 +1812,27 @@ IOReturn ReimsGraphics::newUserClient(task_t owningTask, void *securityID, UInt3
 	bool clear = false;
 	bool marked = scanoutOwner.beginOpen(owningTask, held && !held->isInactive(), &clear);
 	bool stale = modeConfig.serverOpens();
+	const bool zero = roomWrites.zeroes(clear, displayConnectTaken);
 	IOLockUnlock(stateLock);
 	if (clear) {
 		// A task that is not the scanout's last owner: the room holds what that owner left, which
 		// goes before this task owns it (RgfxScanoutOwner.hpp). Every other task's hold of the
 		// scanout goes first, so none of theirs lands after the zeros. A room the kernel will not
-		// map for the zeros fails the open, as a block's does its grant.
+		// map for the zeros fails the open, as a block's does its grant. A room whose display was
+		// not plugged in since its last zeros holds no owner's bytes, and is left unwritten, so
+		// the host commits none of its pages (RgfxRoomWrites).
 		scanoutOwnerMoved(owningTask);
-		const bool zeroed = zeroScanoutRoom();
+		const bool zeroed = zero ? zeroScanoutRoom() : true;
+		if (!zero)
+			IOLog("ReimsGraphics: display %u: the scanout's room kept for its new owner: not "
+			      "plugged in since its last zeros\n",
+			      displayId);
 		const void *oldTask = nullptr, *oldClient = nullptr;
 		IOLockLock(stateLock);
-		if (zeroed)
+		if (zeroed) {
 			scanoutOwner.endClear();
-		else
+			roomWrites.ownerMoved(connected);
+		} else
 			scanoutOwner.endOpen(owningTask, nullptr, marked, &oldTask, &oldClient);
 		IOLockUnlock(stateLock);
 		if (!zeroed)
@@ -1852,6 +1926,9 @@ bool ReimsGraphics::start(IOService *provider)
 	submitRoom = false;
 	displayColorTaken = false;
 	displayScaleTaken = false;
+	displayRateTaken = false;
+	stopRequestTaken = false;
+	stopRequestPublished = false;
 	displayScale = 0;
 	hostTime = false;
 	guestTimes = false;
@@ -2058,11 +2135,26 @@ bool ReimsGraphics::start(IOService *provider)
 		constexpr uint64_t kCarriesPast = RGFX_FEATURE_MULTI_DISPLAY | RGFX_FEATURE_POINTER_OVER |
 		                                  RGFX_FEATURE_DISPLAY_BOUNDS;
 		displayBoundsTaken = (took & kCarriesPast) == kCarriesPast;
-		// Of feature bits 64 to 95, those taken (RgfxSurfaceHold.hpp): SURFACE_HOLD. A host older
+		// Of feature bits 64 to 95, those taken (RgfxSurfaceHold.hpp): SURFACE_HOLD,
+		// DISPLAY_RATE, and DISPLAY_CONNECT where BAR 5 maps the scanouts' whole span. Nothing
+		// touches BAR 5 before the take: the host maps its memory only from then. A host older
 		// than DRIVER_FEATURES_EXT reads 0 at both offsets and ignores the write.
+		UInt64 scanoutsBar = 0;
+#if defined(__x86_64__)
+		scanouts = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+		if (scanouts) {
+			scanouts->retain();
+			scanoutsBar = scanouts->getLength();
+		}
+#endif
 		const UInt32 offeredExt = readRegister(RGFX_REG_FEATURES_EXT);
-		writeRegister(RGFX_REG_DRIVER_FEATURES_EXT, rgfxDriverFeaturesExt(offeredExt));
+		writeRegister(RGFX_REG_DRIVER_FEATURES_EXT, rgfxDriverFeaturesExt(offeredExt, scanoutsBar));
 		const UInt32 tookExt = readRegister(RGFX_REG_DRIVER_FEATURES_EXT);
+		displayRateTaken = (tookExt & RGFX_FEATURE_EXT_DISPLAY_RATE) != 0;
+		displayConnectTaken = (tookExt & RGFX_FEATURE_EXT_DISPLAY_CONNECT) != 0;
+		if (!displayConnectTaken)
+			OSSafeReleaseNULL(scanouts);
+		stopRequestTaken = (tookExt & RGFX_FEATURE_EXT_STOP_REQUEST) != 0;
 		IOLog("ReimsGraphics: features 64 to 95 offered 0x%x, taken 0x%x\n", offeredExt, tookExt);
 		setProperty("RgfxFeaturesExtOffered", offeredExt, 32);
 		setProperty("RgfxFeaturesExtTaken", tookExt, 32);
@@ -2304,6 +2396,7 @@ void ReimsGraphics::releaseMappings()
 	OSSafeReleaseNULL(controlDataMap);
 	OSSafeReleaseNULL(ringMap);
 	OSSafeReleaseNULL(region);
+	OSSafeReleaseNULL(scanouts);
 	OSSafeReleaseNULL(registerMap);
 	rings = nullptr;
 	controlData = nullptr;
@@ -2342,12 +2435,18 @@ void ReimsGraphics::publishFramebuffer()
 	// Display 0's framebuffer is its controller's first dependent (index 0), named by its own
 	// registry ID, and each head the dependent of that ID at its display's index: IOGraphics makes
 	// one controller of the framebuffers of a dependent ID, each at its index, and the first of
-	// them to open links every one started (IOGraphics' open source, IOFBController). IOFramebuffer
-	// finishes a framebuffer's open (postOpen) only for one with a dependent ID: there it publishes
+	// them to open links every one started (IOGraphics' open source, IOFBController). Where the
+	// framebuffer took DISPLAY_CONNECT, each head is a controller of its own instead, its own
+	// registry ID at index 0, so a plug or an unplug of one display leaves the others'
+	// IODisplayConnect as it was (RgfxDisplayTable.hpp, rgfxDependentOf). IOFramebuffer finishes
+	// a framebuffer's open (postOpen) only for one with a dependent ID: there it publishes
 	// kIOFBNeedsRefreshKey, initialises the scanout (initFB) and tests the hardware cursor, which
 	// publishes kIOFBCursorInfoKey.
-	setProperty(kIOFBDependentIDKey, device->getRegistryEntryID(), 64);
-	setProperty(kIOFBDependentIndexKey, isHead() ? displayId : 0u, 32);
+	const RgfxDependent dependent =
+	    rgfxDependentOf(device->getRegistryEntryID(), getRegistryEntryID(),
+	                    isHead() ? displayId : 0u, displayConnectTaken);
+	setProperty(kIOFBDependentIDKey, dependent.id, 64);
+	setProperty(kIOFBDependentIndexKey, dependent.index, 32);
 
 	// The timings the OS may program (validateDetailedTiming takes only the device's modes
 	// among them). The scanout has no signal of its own, so any sync and level goes, and
@@ -2525,12 +2624,17 @@ bool ReimsGraphics::startHead(IOService *provider)
 	region = device->region;
 	region->retain();
 	regionSize = device->regionSize;
+	scanouts = device->scanouts;
+	if (scanouts)
+		scanouts->retain();
+	displayConnectTaken = device->displayConnectTaken;
 	cursorPixels = device->cursorPixels;
 	displayColorTaken = device->displayColorTaken;
 #if defined(__arm64e__)
 	cursorColorTaken = device->cursorColorTaken;
 #endif
 	displayScaleTaken = device->displayScaleTaken;
+	displayRateTaken = device->displayRateTaken;
 	displayPowerTaken = device->displayPowerTaken;
 	assignedLength = device->assignedLength;
 	started = false;
@@ -2553,6 +2657,7 @@ bool ReimsGraphics::startHead(IOService *provider)
 		IOLog("ReimsGraphics: display %u: the device lists no usable modes for it (0x%x)\n",
 		      displayId, r);
 		OSSafeReleaseNULL(region);
+		OSSafeReleaseNULL(scanouts);
 		return false;
 	}
 	IOLog("ReimsGraphics: display %u, %u modes, scanout room 0x%llx bytes at 0x%llx\n", displayId,
@@ -2565,6 +2670,7 @@ bool ReimsGraphics::startHead(IOService *provider)
 		stopMobile();
 		freeMobileChanges();
 		OSSafeReleaseNULL(region);
+		OSSafeReleaseNULL(scanouts);
 		return false;
 	}
 #endif
@@ -2577,6 +2683,7 @@ bool ReimsGraphics::startHead(IOService *provider)
 	freeMobileChanges();
 #endif
 	OSSafeReleaseNULL(region);
+	OSSafeReleaseNULL(scanouts);
 	return false;
 }
 
@@ -2715,7 +2822,7 @@ IODeviceMemory *ReimsGraphics::getApertureRange(IOPixelAperture aperture)
 		return nullptr;
 	UInt64 length = round_page_64(static_cast<UInt64>(strideFor(m.width)) * m.height);
 	FBTRACE(8, "getApertureRange: %ux%u, 0x%llx bytes", m.width, m.height, length);
-	return IODeviceMemory::withSubRange(region, scanoutRoom().offset, length);
+	return roomMemory(scanoutRoom().offset, length);
 }
 
 // The scanout's room. IOFramebuffer maps it into the task that asks for it on a user client (its
@@ -2750,7 +2857,7 @@ IODeviceMemory *ReimsGraphics::getVRAMRange()
 	if (!given)
 		return nullptr;
 	const RgfxRoom own = scanoutRoom();
-	return IODeviceMemory::withSubRange(region, own.offset, own.length);
+	return roomMemory(own.offset, own.length);
 }
 
 // IOFramebuffer's setup for the current mode: the thread that runs it is marked while it runs, so

@@ -38,7 +38,7 @@ fn av1c(header: &SequenceHeader, config_obus: &[u8]) -> Vec<u8> {
 }
 
 /// The stream `name`'s `av1C`, its sequence header in `configOBUs`.
-fn record_of(name: &str) -> Vec<u8> {
+pub(super) fn record_of(name: &str) -> Vec<u8> {
     let (unit, header) = sequence_obu(name);
     av1c(&header, &unit)
 }
@@ -76,7 +76,7 @@ fn a_record_without_a_sequence_header_is_told_by_its_own_fields() {
 
 #[test]
 fn an_av1_session_hands_the_backend_its_config_obus_then_whole_samples() {
-    let guest = Guest::of(Codec::Av1, Ok(Decoded::Landed), None);
+    let guest = Guest::of(Codec::Av1, Ok(Decoded::Landed(LandedBy::Hardware)), None);
     let (unit, _) = sequence_obu("svt-main8");
     guest.start(&record_of("svt-main8"));
     guest.next_of(b"Dpba");

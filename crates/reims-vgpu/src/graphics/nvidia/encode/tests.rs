@@ -75,21 +75,18 @@ fn frames_are_coded_in_place_where_every_profile_of_the_codec_is() {
             .map(|e| encode_caps(e, supports).flags)
             .collect()
     };
-    assert_eq!(flags(&supports), [RGFX_VIDEO_ENCODE_CAP_IN_PLACE, 0]);
+    // Every encode entry takes frames in the guest's coding order.
+    let both = RGFX_VIDEO_ENCODE_CAP_IN_PLACE | RGFX_VIDEO_ENCODE_CAP_REORDERED;
+    let reordered = RGFX_VIDEO_ENCODE_CAP_REORDERED;
+    assert_eq!(flags(&supports), [both, reordered]);
     let mut all = supports;
     all[3].in_place = true;
-    assert_eq!(
-        flags(&all),
-        [
-            RGFX_VIDEO_ENCODE_CAP_IN_PLACE,
-            RGFX_VIDEO_ENCODE_CAP_IN_PLACE
-        ]
-    );
+    assert_eq!(flags(&all), [both, both]);
     let none = all.map(|s| EncodeProfileSupport {
         in_place: false,
         ..s
     });
-    assert_eq!(flags(&none), [0, 0]);
+    assert_eq!(flags(&none), [reordered, reordered]);
     let decode = RgfxVideoCodecCaps {
         direction: RGFX_VIDEO_DECODE,
         ..entries[0]
@@ -190,6 +187,14 @@ fn the_nvenc_settings_of_the_wire_s() {
         (None, None, false)
     );
     assert_eq!((made.preset, made.tuning), (1, Tuning::HighQuality));
+    assert!(!made.coding_order);
+    let reordered = RgfxVideoEncodeSettings {
+        flags: RGFX_VIDEO_ENCODE_REORDERED,
+        ..base
+    };
+    let made_reordered = params_of(RGFX_VIDEO_CODEC_H264, &reordered).unwrap();
+    assert!(made_reordered.coding_order);
+    assert_eq!(made_reordered.b_frames, 0);
     let made = params_of(
         RGFX_VIDEO_CODEC_H264,
         &RgfxVideoEncodeSettings {
@@ -268,6 +273,10 @@ fn what_starts_a_new_sequence() {
         RgfxVideoEncodeSettings { matrix: 9, ..old },
         RgfxVideoEncodeSettings {
             entropy: RGFX_VIDEO_ENTROPY_CAVLC,
+            ..old
+        },
+        RgfxVideoEncodeSettings {
+            flags: RGFX_VIDEO_ENCODE_REORDERED,
             ..old
         },
     ] {
@@ -517,8 +526,9 @@ fn each_profile_encodes_through_a_session_and_decodes_back_on_nvdec() {
                 cache: None,
                 rows_room: None,
                 image: None,
-                #[cfg(unix)]
                 surface: None,
+                #[cfg(windows)]
+                drawn: None,
             };
             let mut decoder = AnnexBDecoder::new(
                 &gpu,
@@ -777,8 +787,9 @@ fn frames_coded_in_place_decode_back_on_nvdec() {
                 cache: None,
                 rows_room: None,
                 image: None,
-                #[cfg(unix)]
                 surface: None,
+                #[cfg(windows)]
+                drawn: None,
             };
             let mut qp = None;
             // The last try of each frame: its access unit.
@@ -989,8 +1000,9 @@ fn frames_filled_by_the_gpu_encode_as_uploaded<P: Platform>(
                 cache: None,
                 rows_room: None,
                 image: None,
-                #[cfg(unix)]
                 surface: None,
+                #[cfg(windows)]
+                drawn: None,
             };
             let mut streams = Vec::new();
             for filled in [false, true] {
@@ -1169,8 +1181,9 @@ fn a_frame_refused_in_place_leaves_the_gpu_fill_on<P: Platform>(
         cache: None,
         rows_room: None,
         image: None,
-        #[cfg(unix)]
         surface: None,
+        #[cfg(windows)]
+        drawn: None,
     };
     let encoder = NvencHostEncoder::<P>::new(
         &video.gpu,
@@ -1293,8 +1306,9 @@ fn an_encoder_not_made_is_made_again_at_the_next_frame() {
         cache: None,
         rows_room: None,
         image: None,
-        #[cfg(unix)]
         surface: None,
+        #[cfg(windows)]
+        drawn: None,
     };
     for n in 0..4u64 {
         write_planes::<FakePlatform>(&source, &s, planes, n as usize);
@@ -1393,8 +1407,9 @@ fn a_frame_whose_copy_the_platform_refuses_is_uploaded<P: Platform>(
         cache: None,
         rows_room: None,
         image: None,
-        #[cfg(unix)]
         surface: None,
+        #[cfg(windows)]
+        drawn: None,
     };
     let mut filler = Filler::new(device, &video.gpu, &video.runtime);
     filler.refuse_copies = 1;
@@ -1506,8 +1521,9 @@ fn a_frame_whose_copy_fails_fails_and_its_filler_is_kept<P: Platform>(
         cache: None,
         rows_room: None,
         image: None,
-        #[cfg(unix)]
         surface: None,
+        #[cfg(windows)]
+        drawn: None,
     };
     let filler = Filler::new(device, &video.gpu, &video.runtime);
     let encoder =

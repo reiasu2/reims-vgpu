@@ -125,7 +125,7 @@ use reims_vgpu_video::nvidia::{
     EncodeProfileSupport, Gpu, GpuSelector, ImportedBuffer, MemoryPlane, NvdecCodec, ReadPlane,
     SurfaceFormat, Unwritten, decode_capabilities, encode_profiles,
 };
-use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, Stream};
+use reims_vgpu_video::paravirt::{Decoded, Encoder, EncoderConfig, LandedBy, Stream};
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
@@ -202,6 +202,8 @@ pub(crate) struct NvidiaGpu {
     pub(crate) vendor_id: u32,
     /// The GPU's PCI domain, bus, device and function; `None` where the device lists none.
     pub(crate) pci: Option<(u32, u32, u32, u32)>,
+    /// The GPU's Windows LUID, where the platform device answers one.
+    pub(crate) luid: Option<[u8; 8]>,
 }
 
 /// NVDEC's video for `device`'s sessions, whose GPU is `gpu`: the one they share, made on first
@@ -273,21 +275,51 @@ impl<P: Platform> NvidiaVideo<P> {
             );
             return None;
         }
-        let Some((domain, bus, slot, function)) = facts.pci else {
-            log::info!("hardware video: not on {NAME}: the GPU lists no PCI address");
-            return None;
-        };
-        let address = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
         // Every session kind's threads and waits in the NVIDIA crate run on `runtime`, an
         // encoder's made before any decoder's too, and the crate arms the runtime's exit gate as
         // CUDA loads, as a VA display takes its runtime as it opens.
-        reims_vgpu_video::nvidia::use_runtime(runtime);
-        let gpu = match Gpu::open(&GpuSelector::PciBusId(address.clone())) {
-            Ok(gpu) => Arc::new(gpu),
-            Err(error) => {
-                log::info!(
-                    "hardware video: not on {NAME}: CUDA opens no GPU at {address} ({error})"
-                );
+        let (address, gpu) = match (facts.pci, facts.luid) {
+            (Some((domain, bus, slot, function)), luid) => {
+                let pci = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
+                reims_vgpu_video::nvidia::use_runtime(runtime);
+                match Gpu::open(&GpuSelector::PciBusId(pci.clone())) {
+                    Ok(gpu) => (pci, Arc::new(gpu)),
+                    Err(pci_err) => match luid {
+                        Some(luid) => match Gpu::open(&GpuSelector::Luid(luid)) {
+                            Ok(gpu) => (gpu.info().pci_bus_id.clone(), Arc::new(gpu)),
+                            Err(luid_err) => {
+                                log::info!(
+                                    "hardware video: not on {NAME}: CUDA opens no GPU at {pci} \
+                                     ({pci_err}) or LUID {luid:02x?} ({luid_err})"
+                                );
+                                return None;
+                            }
+                        },
+                        None => {
+                            log::info!(
+                                "hardware video: not on {NAME}: CUDA opens no GPU at {pci} \
+                                 ({pci_err})"
+                            );
+                            return None;
+                        }
+                    },
+                }
+            }
+            (None, Some(luid)) => {
+                reims_vgpu_video::nvidia::use_runtime(runtime);
+                match Gpu::open(&GpuSelector::Luid(luid)) {
+                    Ok(gpu) => (gpu.info().pci_bus_id.clone(), Arc::new(gpu)),
+                    Err(error) => {
+                        log::info!(
+                            "hardware video: not on {NAME}: CUDA opens no GPU for LUID \
+                             {luid:02x?} ({error})"
+                        );
+                        return None;
+                    }
+                }
+            }
+            (None, None) => {
+                log::info!("hardware video: not on {NAME}: the GPU lists no PCI address or LUID");
                 return None;
             }
         };
@@ -490,9 +522,13 @@ fn import<P: Platform>(buffer: &P::Buffer, gpu: &Arc<Gpu>) -> Result<ImportedBuf
 
 /// The memory `exported` names imported on `gpu`; `Err` says why not.
 fn import_exported(exported: ExportedMemory, gpu: &Arc<Gpu>) -> Result<ImportedBuffer, String> {
+    #[cfg(unix)]
+    let handle = exported.fd;
+    #[cfg(windows)]
+    let handle = exported.handle;
     ImportedBuffer::import(
         gpu,
-        exported.fd,
+        handle,
         exported.allocation_size,
         exported.offset,
         exported.length,
@@ -1308,7 +1344,7 @@ impl<P: Platform> GuestDecoder<P> for NvGuestDecoder<P> {
         parameter_sets: &[u8],
         au: &[u8],
         output: &GuestOutput<'_, P>,
-    ) -> Result<bool, VideoError> {
+    ) -> Result<Decoded, VideoError> {
         self.land(parameter_sets, au, output, None)
     }
 
@@ -1329,7 +1365,7 @@ impl<P: Platform> GuestDecoder<P> for NvGuestDecoder<P> {
         au: &[u8],
         output: &GuestOutput<'_, P>,
         region: [u32; 4],
-    ) -> Result<bool, VideoError> {
+    ) -> Result<Decoded, VideoError> {
         self.land(parameter_sets, au, output, Some(region))
     }
 }
@@ -1343,12 +1379,12 @@ impl<P: Platform> NvGuestDecoder<P> {
         au: &[u8],
         output: &GuestOutput<'_, P>,
         region: Option<[u32; 4]>,
-    ) -> Result<bool, VideoError> {
+    ) -> Result<Decoded, VideoError> {
         if !parameter_sets.is_empty() {
             (self.decoder.parameter_sets(parameter_sets)).map_err(video_error)?;
         }
         let Some(mut picture) = self.decoder.decode(au).map_err(video_error)? else {
-            return Ok(false);
+            return Ok(Decoded::Skipped);
         };
         if let Some([x, y, width, height]) = region {
             picture
@@ -1375,6 +1411,12 @@ impl<P: Platform> NvGuestDecoder<P> {
         }
         let size = (target.width(), target.height());
         let planes = target.planes();
+        // The 4:4:4 picture by the GPU's gather, any other by CUDA's copies into the pages.
+        let by = if four_four_four {
+            LandedBy::Gpu
+        } else {
+            LandedBy::Hardware
+        };
         let written = if four_four_four {
             self.gather(&picture, size, &planes, output.buffer)?
         } else {
@@ -1393,7 +1435,7 @@ impl<P: Platform> NvGuestDecoder<P> {
             written.map_err(video_error)?.map_err(unwritten_why)
         };
         match written {
-            Ok(()) => return Ok(true),
+            Ok(()) => return Ok(Decoded::Landed(by)),
             Err(why) => self.copied_because(why),
         }
         let read = picture.read_back(size).map_err(video_error)?;
@@ -1419,7 +1461,7 @@ impl<P: Platform> NvGuestDecoder<P> {
             copy_planes(&read, &planes, surface).map_err(VideoError::Malfunction)?;
         }
         drop(view);
-        Ok(true)
+        Ok(Decoded::Landed(LandedBy::Cpu))
     }
 
     /// Writes `picture`, a 4:4:4 one, into `planes` of the surface `buffer` lies over, by the GPU
@@ -1665,7 +1707,8 @@ fn copy_rows(
     }
 }
 
-/// What a VideoToolbox decoder sees of `error`: a stream that does not decode, or whose picture
+/// What a VideoToolbox decoder sees of `error`: a picture that predicts from a reference the
+/// decoder does not hold as a missing reference; a stream that does not decode, or whose picture
 /// NVDEC failed, as bad data; one NVDEC cannot decode as unsupported; a leading picture the
 /// stream's random access skips as skipped; and the rest as the decoder's malfunction, a
 /// picture smaller than NVDEC decodes among them, as Apple's decoders answer a size they do not
@@ -1673,6 +1716,7 @@ fn copy_rows(
 fn video_error(error: reims_vgpu_video::nvidia::Error) -> VideoError {
     use reims_vgpu_video::nvidia::Error;
     match error {
+        Error::MissingReference(_) => VideoError::MissingReference(error.to_string()),
         Error::Bitstream(_) | Error::Picture(_) | Error::DecodeFailed(_) => {
             VideoError::BadData(error.to_string())
         }

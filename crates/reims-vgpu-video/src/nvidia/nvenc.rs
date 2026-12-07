@@ -57,7 +57,10 @@ impl Nvenc {
     }
 
     fn load() -> Result<Self, Error> {
+        #[cfg(target_os = "linux")]
         let library = Library::open(c"libnvidia-encode.so.1")?;
+        #[cfg(windows)]
+        let library = Library::open(c"nvEncodeAPI64.dll")?;
         let entry_points = NvencEntryPoints::load(&library)?;
         let mut version = 0u32;
         // SAFETY: the pointer is to a live u32.
@@ -226,7 +229,8 @@ pub(crate) enum Submission {
     /// packet, and `idr` makes it an IDR picture with its parameter sets
     /// before it. `unadvanced` codes it without advancing the encoder's
     /// state, which state buffer 0 then holds as it would be after it
-    /// ([`Session::restore_state`]).
+    /// ([`Session::restore_state`]). `planned` is its plan in a session
+    /// without picture type decision.
     Frame {
         input: Buffer,
         output: Buffer,
@@ -235,9 +239,22 @@ pub(crate) enum Submission {
         timestamp: u64,
         idr: bool,
         unadvanced: bool,
+        planned: Option<PicturePlan>,
     },
     /// The end of the stream: every frame NVENC holds comes out.
     End,
+}
+
+/// A picture as a session without picture type decision (`enablePTD` 0)
+/// plans it: its type (`pictureType`), whether later pictures may predict
+/// from it (`refPicFlag`), and its order count in display order
+/// (`displayPOCSyntax`), of HEVC's member where `hevc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PicturePlan {
+    pub(crate) picture_type: ffi::NV_ENC_PIC_TYPE,
+    pub(crate) reference: bool,
+    pub(crate) display_poc: u32,
+    pub(crate) hevc: bool,
 }
 
 // SAFETY: an NVENC session may be driven from any thread, one call at a
@@ -780,6 +797,7 @@ impl Session {
                 timestamp,
                 idr,
                 unadvanced,
+                planned,
             } => {
                 let output = self.output(output, &[BufferKind::Bitstream])?;
                 self.submitted.borrow().check_free(output)?;
@@ -804,6 +822,10 @@ impl Session {
                 if unadvanced {
                     picture.encodePicFlags |= ffi::NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE;
                     picture.stateBufferIdx = 0;
+                }
+                if let Some(plan) = planned {
+                    picture.pictureType = plan.picture_type;
+                    (picture.codecPicParams).set_order(plan.hevc, plan.display_poc, plan.reference);
                 }
             }
             Submission::End => picture.encodePicFlags = ffi::NV_ENC_PIC_FLAG_EOS,

@@ -654,26 +654,29 @@ fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): about
-/// twice [`QEMU_EXIT_MEASURED`] ([`super::follows_the_measured_exit`]).
+/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): 60 s,
+/// which covers QEMU's bounded exit ([`super::qemu_exit_bound`]) with [`QEMU_EXIT_MEASURED`],
+/// 46.61 s, with room for the spread of the exits measured here, 2.4 to 28.1 s in three boots.
 pub const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The longest QEMU took to end on Windows, from the guest's shutdown to the process's end.
-/// **Measured** on an Intel UHD Graphics 630, Windows 11, 2026-11-20, three boots of a macOS
-/// 26.7.2 guest stopped after Safari ran a WebGL page: 2.4, 4.9 and 28.1 s. In the 28.1 s, QEMU
-/// called `ExitProcess` 1.4 s after the shutdown, and its process ended 26.7 s after that. A stop
-/// that gave QEMU 15 s after `quit` (10 s, then 5 s after `TerminateProcess`) ended in "did not
-/// exit", with QEMU gone 2 s later.
+/// The longest QEMU took to end on Windows, from the guest's shutdown to the process's end: the
+/// rest of QEMU's exit past its bounded waits ([`super::qemu_exit_bound`]). **Measured** on an
+/// Intel UHD Graphics 630, Windows 11, 2026-11-20, three boots of a macOS 26.7.2 guest stopped
+/// after Apple's browser ran a WebGL page: 2.4, 4.9 and 28.1 s. In the 28.1 s, QEMU called
+/// `ExitProcess` 1.4 s after the shutdown, and its process ended 26.7 s after that. A stop that
+/// gave QEMU 15 s after `quit` (10 s, then 5 s after `TerminateProcess`) ended in "did not exit",
+/// with QEMU gone 2 s later.
 pub const QEMU_EXIT_MEASURED: std::time::Duration = std::time::Duration::from_millis(28_100);
 
-const _: () = assert!(super::follows_the_measured_exit(
-    QUIT_WAIT,
-    QEMU_EXIT_MEASURED
-));
+const _: () = assert!(super::covers_qemu_exit(QUIT_WAIT, QEMU_EXIT_MEASURED));
 
 /// The ways a stop ends a QEMU that QMP's `quit` did not: TerminateProcess. Windows has no
 /// signal that asks a process with no console to end.
-pub const ENDS: &[super::End] = &[(terminate, "killed (TerminateProcess)")];
+pub const ENDS: &[super::End] = &[super::End {
+    send: terminate,
+    said: "killed (TerminateProcess)",
+    quits: false,
+}];
 
 fn terminate(pid: i32) {
     use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
@@ -1214,6 +1217,45 @@ pub fn same_file_system(a: &Path, b: &Path) -> bool {
         Some(String::from_utf16_lossy(&root[..n]).to_lowercase())
     };
     matches!((volume(a), volume(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Whether the volume holding `dir` supports reparse points (NTFS / ReFS), which Windows
+/// requires to create an AF_UNIX socket file inside `dir`. exFAT and FAT32 do not.
+pub fn supports_unix_sockets(dir: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
+    let mut probe = dir;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent == probe {
+            break;
+        }
+        probe = parent;
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = vec![0u16; 1024];
+    // SAFETY: wide is NUL-terminated, and root holds its length in UTF-16 units.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return false;
+    }
+    let mut flags = 0u32;
+    // SAFETY: root is NUL-terminated from GetVolumePathNameW; optional output pointers are null.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    ok != 0 && (flags & FILE_SUPPORTS_REPARSE_POINTS) != 0
 }
 
 /// Whether another process holds the file `p` open so that it can be neither deleted nor

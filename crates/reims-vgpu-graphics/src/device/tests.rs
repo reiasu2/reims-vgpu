@@ -11,10 +11,12 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 use super::*;
 use crate::display::CursorImage;
 
+mod connect;
 mod cursor_color;
 mod displays;
 mod motion;
 mod posting;
+mod stop;
 mod vt;
 
 /// How many times [`eventually`] polls, a millisecond's sleep apart, for a state the device's own
@@ -34,8 +36,18 @@ pub(super) fn eventually(mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// A refresh rate at which the refresh thread never runs during a test: a period of 1000 s. The
-/// tests run each refresh themselves ([`Shared::refresh`]).
+/// tests run each refresh themselves ([`Shared::refresh`]). A refresh thread reads its screen's
+/// mode for its next refresh's time and sleeps to it, so a rig hands its device over only once
+/// each display's thread has read this rate ([`TestScreen::paced`]): a rate a test sets after,
+/// as [`rig_of_rates`] does, never paces it, and no refresh of the thread's runs beside the
+/// test's own. The thread of a display unplugged, which waits for its plug with no timer
+/// ([`Shared::wait_unplugged`]), reads no rate until its wake: the rig hands it over once it
+/// waits.
 const NEVER_MHZ: u32 = 1;
+
+/// The prefix of the names of the device's refresh threads (`reims-vgpu.graphics-refresh` and
+/// `reims-vgpu.graphics-refresh-<i>`).
+const REFRESH_THREAD: &str = "reims-vgpu.graphics-refresh";
 
 /// What the screen was told, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,15 +59,29 @@ enum Told {
     Power(bool),
 }
 
-/// A screen with a mode the test sets, recording what it is told.
+/// A screen with a mode, other rates and a set rate the test sets, recording what it is told.
 struct TestScreen {
     mode: Arc<Mutex<Mode>>,
+    rates: Arc<Mutex<Vec<u32>>>,
+    fixed: Arc<Mutex<Option<u32>>>,
     told: Arc<Mutex<Vec<Told>>>,
+    /// Its display's refresh thread has read its mode, and so paced its next refresh by it.
+    paced: Arc<AtomicBool>,
 }
 
 impl Screen for TestScreen {
     fn mode(&self) -> Mode {
-        *self.mode.lock()
+        let mode = *self.mode.lock();
+        if (std::thread::current().name()).is_some_and(|name| name.starts_with(REFRESH_THREAD)) {
+            self.paced.store(true, Ordering::SeqCst);
+        }
+        mode
+    }
+    fn rates(&self) -> Vec<u32> {
+        self.rates.lock().clone()
+    }
+    fn fixed_rate(&self) -> Option<u32> {
+        *self.fixed.lock()
     }
     fn scanout(&self, scanout: Option<Scanout>) {
         self.told.lock().push(Told::Scanout(scanout));
@@ -162,6 +188,10 @@ struct Rig {
     device: Device,
     /// Display 0's screen's mode.
     mode: Arc<Mutex<Mode>>,
+    /// Display 0's screen's other rates (`Screen::rates`), none at first.
+    rates: Arc<Mutex<Vec<u32>>>,
+    /// Display 0's set rate (`Screen::fixed_rate`), none at first.
+    fixed: Arc<Mutex<Option<u32>>>,
     /// What display 0's screen was told.
     told: Arc<Mutex<Vec<Told>>>,
     /// The screens of displays 1 and up, on a device of more than one display.
@@ -197,6 +227,13 @@ impl Rig {
 
     /// [`Self::new`], for a device of `count` displays.
     fn of_displays(count: usize) -> Rig {
+        Rig::of_displays_connected(count, None)
+    }
+
+    /// [`Self::of_displays`], the device's displays with a connected state where `connected`
+    /// gives them one (`Device::with_connected_screens`), display `i` plugged in at the start
+    /// where its bit `i` is set.
+    fn of_displays_connected(count: usize, connected: Option<u32>) -> Rig {
         let interrupts = Arc::new(AtomicU32::new(0));
         let presented = Arc::new(Mutex::new(Vec::new()));
         let refreshes = Arc::new(AtomicU32::new(0));
@@ -211,7 +248,7 @@ impl Rig {
             degraded: Arc::clone(&degraded),
             by_display: Arc::clone(&by_display),
         };
-        let mut rig = Rig::with_displays(Box::new(host), Lanes::default(), count);
+        let mut rig = Rig::made(Box::new(host), Lanes::default(), count, connected);
         rig.interrupts = interrupts;
         rig.presented = presented;
         rig.refreshes = refreshes;
@@ -231,28 +268,64 @@ impl Rig {
         Rig::with_displays(host, lanes, 1)
     }
 
-    /// [`Self::with_lanes`], for a device of `count` displays, each screen's mode [`MODE`].
+    /// [`Self::with_lanes`], for a device of `count` displays, each screen's mode [`MODE`],
+    /// handed over once each display's refresh thread has paced its next refresh by it
+    /// ([`NEVER_MHZ`]), or waits unplugged.
     fn with_displays(host: Box<dyn Host>, lanes: Lanes, count: usize) -> Rig {
+        Rig::made(host, lanes, count, None)
+    }
+
+    /// [`Self::with_displays`], with a connected state where `connected` gives one: the region
+    /// then has the scanouts' tail.
+    fn made(host: Box<dyn Host>, lanes: Lanes, count: usize, connected: Option<u32>) -> Rig {
         let mut screens: Vec<ScreenRecord> = (0..count)
             .map(|_| (Arc::new(Mutex::new(MODE)), Arc::new(Mutex::new(Vec::new()))))
             .collect();
+        let paced: Vec<Arc<AtomicBool>> = (0..count).map(|_| Arc::default()).collect();
         let interrupts = Arc::new(AtomicU32::new(0));
         let presented = Arc::new(Mutex::new(Vec::new()));
-        let region = Arc::new(Region::new(REGION_SIZE as usize).unwrap());
-        let boxed = (screens.iter())
-            .map(|(mode, told)| {
+        let tail = if connected.is_some() {
+            RGFX_SCANOUTS_SPAN as usize
+        } else {
+            0
+        };
+        let region = Arc::new(Region::with_tail(REGION_SIZE as usize, tail).unwrap());
+        let rates = Arc::new(Mutex::new(Vec::new()));
+        let fixed = Arc::new(Mutex::new(None));
+        let boxed = (screens.iter().enumerate())
+            .map(|(i, (mode, told))| {
                 let screen: Box<dyn Screen> = Box::new(TestScreen {
                     mode: Arc::clone(mode),
+                    rates: if i == 0 {
+                        Arc::clone(&rates)
+                    } else {
+                        Arc::default()
+                    },
+                    fixed: if i == 0 {
+                        Arc::clone(&fixed)
+                    } else {
+                        Arc::default()
+                    },
                     told: Arc::clone(told),
+                    paced: Arc::clone(&paced[i]),
                 });
                 screen
             })
             .collect();
-        let device = Device::with_lanes(region, host, boxed, lanes).unwrap();
+        let device = Device::with_lanes(region, host, boxed, connected, lanes).unwrap();
+        for (i, paced) in paced.iter().enumerate() {
+            let waits = || device.shared.displays[i].waiting.load(Ordering::SeqCst);
+            assert!(
+                eventually(|| paced.load(Ordering::SeqCst) || waits()),
+                "display {i}'s refresh thread neither read its screen's mode nor waits unplugged"
+            );
+        }
         let (mode, told) = screens.remove(0);
         Rig {
             device,
             mode,
+            rates,
+            fixed,
             told,
             more: screens,
             interrupts,
@@ -404,6 +477,42 @@ impl Rig {
             .store(1, Ordering::SeqCst);
     }
 
+    /// Waits, [`PATIENCE`] polls at most, for the host to have counted `count` interrupts, and
+    /// fails where it never does or counts more (a rig whose host is the [`TestHost`]). The device
+    /// raises after it publishes the event, on the thread that posts it
+    /// ([`Host::raise_interrupt`]), so a guest that looks at the ring may find the event before
+    /// the raise: a guest that armed the ring waits for the interrupt, and takes the event only
+    /// then. One that takes it inside the post, between its publish and its look at `consumer`,
+    /// is a guest awake that took every record, for which the post arms the ring again and raises
+    /// nothing ([`crate::ring::rearm_or_raise`]).
+    fn interrupts_reach(&self, count: u32) {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        assert!(
+            eventually(|| seen() >= count),
+            "the host counted {} interrupts, never {count}",
+            seen()
+        );
+        assert_eq!(
+            seen(),
+            count,
+            "the host counted more interrupts than {count}"
+        );
+    }
+
+    /// Whether the host's count of interrupts stays `count` over `polls` polls a millisecond's
+    /// sleep apart: what a check that the device raises nothing waits, a span of its own, as a
+    /// raise comes after the event it is for ([`Self::interrupts_reach`]).
+    fn interrupts_stay(&self, count: u32, polls: u32) -> bool {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        for _ in 0..polls {
+            if seen() != count {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        seen() == count
+    }
+
     fn told(&self) -> Vec<Told> {
         std::mem::take(&mut *self.told.lock())
     }
@@ -453,6 +562,47 @@ fn vblank(enabled: u32) -> Vec<u8> {
         enabled,
     };
     c.as_bytes().to_vec()
+}
+
+fn display_rate(display: u32, refresh_mhz: u32) -> Vec<u8> {
+    let c = RgfxSetDisplayRate {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_SET_DISPLAY_RATE,
+            ..Default::default()
+        },
+        display,
+        refresh_mhz,
+    };
+    c.as_bytes().to_vec()
+}
+
+/// A host that offers `DISPLAY_RATE` ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]), as every host of the
+/// library's does.
+struct RatesHost;
+
+impl Host for RatesHost {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn features_ext(&self) -> u32 {
+        RGFX_FEATURE_EXT_DISPLAY_RATE
+    }
+}
+
+/// A rig whose host offers `DISPLAY_RATE`, its display 0's screen at 120 Hz, and whose guest takes
+/// the bit where `takes` (a kext that knows it) before it starts the device.
+fn rig_of_rates(takes: bool) -> Rig {
+    let rig = Rig::with_host(Box::new(RatesHost));
+    *rig.mode.lock() = Mode {
+        refresh_mhz: 120_000,
+        ..MODE
+    };
+    if takes {
+        rig.device.mmio_write(
+            RGFX_REG_DRIVER_FEATURES_EXT.into(),
+            rig.device.mmio_read(RGFX_REG_FEATURES_EXT.into()),
+        );
+    }
+    rig.start();
+    rig
 }
 
 fn display_power(display: u32, on: u32) -> Vec<u8> {
@@ -824,11 +974,11 @@ fn get_displays_answers_the_screen_s_mode() {
             1, 0, 1, 0, 4, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 0
         ]
     );
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 0, "not armed");
+    assert!(rig.interrupts_stay(0, 200), "not armed: nothing raised");
     rig.arm();
     rig.send(get_displays());
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     let armed = rig
         .region()
         .atomic_u32(RGFX_CONTROL_COMPLETE_OFFSET + 0xc0)
@@ -837,7 +987,8 @@ fn get_displays_answers_the_screen_s_mode() {
 }
 
 /// A guest that took `DISPLAY_SCALE` is told the screen's scale between the display's record and
-/// its modes; one that did not gets the answer without it (`get_displays_answers_the_screen_s_mode`)
+/// its modes, and on a screen above 1x is offered the larger mode after the others; one that did
+/// not gets the answer without either (`get_displays_answers_the_screen_s_mode`)
 #[test]
 fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     struct Scales;
@@ -858,9 +1009,9 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
     assert_eq!(
         (header.r#type, header.size, header.seqno),
-        (RGFX_EVT_DISPLAYS, 96, seqno)
+        (RGFX_EVT_DISPLAYS, 104, seqno)
     );
-    let words: Vec<u32> = bytes[16..92]
+    let words: Vec<u32> = bytes[16..104]
         .chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
@@ -868,7 +1019,8 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     assert_eq!(
         words,
         [
-            1, 0, 1, 0, 4, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n
+            1, 0, 1, 0, 5, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 1696,
+            1060, n
         ]
     );
 }
@@ -903,16 +1055,16 @@ fn a_record_taken_before_the_clear_leaves_the_ring_armed() {
     };
     rig.send(get_displays());
     rig.event().unwrap();
-    assert_eq!(
-        rig.interrupts.load(Ordering::SeqCst),
-        0,
-        "taken: nothing raised"
-    );
+    // The post publishes the record, then clears `armed` and arms it again, all under the ring's
+    // lock: once the lock is free, the post is over.
+    drop(rig.device.shared.completion.lock());
     assert_eq!(armed(&rig), 1, "the guest's arm stands");
+    assert!(rig.interrupts_stay(0, 200), "taken: nothing raised");
     take.store(false, Ordering::SeqCst);
     rig.send(get_displays());
+    // The guest that armed and did not take waits for the interrupt (`Rig::interrupts_reach`).
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(armed(&rig), 0);
 }
 
@@ -1184,6 +1336,244 @@ fn a_new_scale_is_told_with_display_changed() {
     assert_eq!((c.header.r#type, c.display), (RGFX_EVT_DISPLAY_CHANGED, 0));
     rig.refresh();
     assert!(rig.quiet_for(2000), "told once");
+}
+
+/// The modes of display 0 in a `DISPLAYS` answer with no scale, each `[width, height,
+/// refresh_mhz]`.
+fn modes_of_display_0(bytes: &[u8]) -> Vec<[u32; 3]> {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    (0..word(32) as usize)
+        .map(|i| {
+            let at = 36 + i * 12;
+            [word(at), word(at + 4), word(at + 8)]
+        })
+        .collect()
+}
+
+/// For a guest that took `DISPLAY_RATE`, a change of the screen's other rates alone, a borderless
+/// window moved to a screen of its size that lists other rates, changes the modes the display
+/// offers: told once with `DISPLAY_CHANGED`, and `GET_DISPLAYS` then answers every size again at
+/// each rate below the screen's
+#[test]
+fn a_screen_s_new_rates_are_told_with_display_changed() {
+    let mut rig = rig_of_rates(true);
+    rig.send(get_displays());
+    let alone = modes_of_display_0(&rig.event().unwrap());
+    assert!(alone.iter().all(|m| m[2] == 120_000), "{alone:?}");
+    *rig.rates.lock() = vec![120_000, 60_000];
+    rig.refresh();
+    let bytes = rig.event().unwrap();
+    let c = RgfxDisplayChanged::read_from_bytes(&bytes).unwrap();
+    assert_eq!((c.header.r#type, c.display), (RGFX_EVT_DISPLAY_CHANGED, 0));
+    rig.refresh();
+    assert!(rig.quiet_for(2000), "told once");
+    rig.send(get_displays());
+    let modes = modes_of_display_0(&rig.event().unwrap());
+    let again: Vec<[u32; 3]> = (alone.iter()).map(|m| [m[0], m[1], 60_000]).collect();
+    assert_eq!(modes, [alone.clone(), again].concat());
+    // The rates gone again: told again, and the display offers its sizes at 120 alone.
+    rig.rates.lock().clear();
+    rig.refresh();
+    let bytes = rig.event().unwrap();
+    let c = RgfxDisplayChanged::read_from_bytes(&bytes).unwrap();
+    assert_eq!((c.header.r#type, c.display), (RGFX_EVT_DISPLAY_CHANGED, 0));
+    rig.send(get_displays());
+    assert_eq!(modes_of_display_0(&rig.event().unwrap()), alone);
+}
+
+/// The next event: display 0's `DISPLAY_CHANGED`.
+fn changed(rig: &mut Rig) {
+    let bytes = rig.event().unwrap();
+    let c = RgfxDisplayChanged::read_from_bytes(&bytes).unwrap();
+    assert_eq!((c.header.r#type, c.display), (RGFX_EVT_DISPLAY_CHANGED, 0));
+}
+
+/// The period of display 0's refreshes, in nanoseconds.
+fn refresh_period(rig: &Rig) -> u64 {
+    let shared = &rig.device.shared;
+    shared.refresh_period_ns(&shared.displays[0])
+}
+
+/// A guest that took `DISPLAY_RATE` and set a mode at a rate its display offers below the
+/// screen's (`SET_DISPLAY_RATE`) has the display's refreshes, its `VBLANK`s and the presents
+/// answered at them, run at that rate; at the screen's again where it sets the screen's, where
+/// the display stops offering the rate (the window moved to a screen that lists it not), and
+/// after a reset; a rate the display does not offer leaves them at the screen's
+#[test]
+fn a_display_s_refreshes_run_at_the_rate_the_guest_set() {
+    const AT_120: u64 = 8_333_333;
+    const AT_60: u64 = 16_666_666;
+    let mut rig = rig_of_rates(true);
+    *rig.rates.lock() = vec![60_000];
+    rig.send(get_displays());
+    rig.event().unwrap();
+    assert_eq!(
+        refresh_period(&rig),
+        AT_120,
+        "the screen's until the guest sets a rate"
+    );
+    let s = rig.send(display_rate(0, 60_000));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(refresh_period(&rig), AT_60);
+    let s = rig.send(display_rate(0, 120_000));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(refresh_period(&rig), AT_120);
+    // A rate the display does not offer.
+    let s = rig.send(display_rate(0, 50_000));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(refresh_period(&rig), AT_120);
+    // The rate gone from the screen's list: the screen's at the refresh that finds it gone.
+    let s = rig.send(display_rate(0, 60_000));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(refresh_period(&rig), AT_60);
+    rig.rates.lock().clear();
+    rig.refresh();
+    assert_eq!(refresh_period(&rig), AT_120);
+    changed(&mut rig);
+    *rig.rates.lock() = vec![60_000];
+    rig.refresh();
+    assert_eq!(refresh_period(&rig), AT_60, "offered again");
+    changed(&mut rig);
+    // A display the guest does not see.
+    let s = rig.send(display_rate(1, 60_000));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_NO_DISPLAY));
+    // A reset forgets the rate.
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    assert_eq!(refresh_period(&rig), AT_120);
+}
+
+/// A kext built before `DISPLAY_RATE`, which never takes it, meets this host as it met one before
+/// it: each size at the screen's rate alone, whatever other rates the screen lists, and its
+/// display's refreshes at the screen's rate
+#[test]
+fn an_older_kext_on_this_host_is_offered_the_screen_s_rate_alone() {
+    let mut rig = rig_of_rates(false);
+    *rig.rates.lock() = vec![60_000];
+    assert_eq!(rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()), 0);
+    rig.send(get_displays());
+    let modes = modes_of_display_0(&rig.event().unwrap());
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|m| m[2] == 120_000), "{modes:?}");
+    rig.refresh();
+    assert!(rig.quiet_for(200), "no change told");
+    assert_eq!(refresh_period(&rig), 8_333_333);
+}
+
+/// A display whose rate is set (`Screen::fixed_rate`, a VM's refresh rate) offers a guest that
+/// took `DISPLAY_RATE` every size at that one rate alone, whatever other rates its screen lists,
+/// and its refreshes run at it once the guest sets it; unset again, the display offers the
+/// screen's rates as before, told with `DISPLAY_CHANGED`
+#[test]
+fn a_display_of_a_set_rate_offers_every_size_at_it_alone() {
+    const AT_60: u64 = 16_666_666;
+    let mut rig = rig_of_rates(true);
+    *rig.rates.lock() = vec![60_000, 50_000];
+    rig.send(get_displays());
+    let all = modes_of_display_0(&rig.event().unwrap());
+    let sizes: Vec<[u32; 2]> = (all.iter().filter(|m| m[2] == 120_000))
+        .map(|m| [m[0], m[1]])
+        .collect();
+    assert!(all.iter().any(|m| m[2] == 60_000) && all.iter().any(|m| m[2] == 50_000));
+    *rig.fixed.lock() = Some(60_000);
+    rig.refresh();
+    changed(&mut rig);
+    rig.send(get_displays());
+    let set = modes_of_display_0(&rig.event().unwrap());
+    let want: Vec<[u32; 3]> = sizes.iter().map(|s| [s[0], s[1], 60_000]).collect();
+    assert_eq!(set, want, "every size at 60 alone");
+    let s = rig.send(display_rate(0, 60_000));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(refresh_period(&rig), AT_60);
+    // Unset: the screen's rates again.
+    *rig.fixed.lock() = None;
+    rig.refresh();
+    changed(&mut rig);
+    rig.send(get_displays());
+    assert_eq!(modes_of_display_0(&rig.event().unwrap()), all);
+}
+
+/// A set rate above the screen's is lowered to the screen's: every size at the screen's rate
+/// alone, none above it, as the host's screen shows no frame faster than it runs
+#[test]
+fn a_set_rate_above_the_screen_s_is_lowered_to_it() {
+    let mut rig = rig_of_rates(true);
+    *rig.rates.lock() = vec![60_000];
+    *rig.fixed.lock() = Some(144_000);
+    rig.send(get_displays());
+    let modes = modes_of_display_0(&rig.event().unwrap());
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|m| m[2] == 120_000), "{modes:?}");
+    let (mode, lowered) = fixed_rate_mode(*rig.mode.lock(), 144_000);
+    assert_eq!((mode.refresh_mhz, lowered), (120_000, true));
+    let (mode, lowered) = fixed_rate_mode(*rig.mode.lock(), 50_000);
+    assert_eq!((mode.refresh_mhz, lowered), (50_000, false));
+    let unknown = Mode {
+        refresh_mhz: 0,
+        ..MODE
+    };
+    assert_eq!(fixed_rate_mode(unknown, 50_000).0.refresh_mhz, 50_000);
+}
+
+/// A kext built before `DISPLAY_RATE` sends no rate, so its display's refreshes run at the
+/// screen's: a set rate leaves its modes at the screen's rate alone, as before
+#[test]
+fn an_older_kext_is_offered_the_screen_s_rate_whatever_rate_is_set() {
+    let mut rig = rig_of_rates(false);
+    *rig.fixed.lock() = Some(60_000);
+    rig.send(get_displays());
+    let modes = modes_of_display_0(&rig.event().unwrap());
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|m| m[2] == 120_000), "{modes:?}");
+}
+
+/// A kext that takes `DISPLAY_RATE` meets a host older than it, which offers no such bit, as
+/// before: its take takes nothing, and its display offers each size at the screen's rate alone
+#[test]
+fn a_kext_that_takes_display_rate_on_an_older_host_takes_nothing() {
+    let mut rig = Rig::new();
+    *rig.mode.lock() = Mode {
+        refresh_mhz: 120_000,
+        ..MODE
+    };
+    *rig.rates.lock() = vec![60_000];
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_EXT.into(),
+        RGFX_FEATURE_EXT_DISPLAY_RATE,
+    );
+    rig.start();
+    assert_eq!(rig.device.mmio_read(RGFX_REG_FEATURES_EXT.into()), 0);
+    assert_eq!(
+        rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()),
+        0,
+        "nothing taken"
+    );
+    rig.send(get_displays());
+    let modes = modes_of_display_0(&rig.event().unwrap());
+    assert!(modes.iter().all(|m| m[2] == 120_000), "{modes:?}");
+}
+
+/// A rig's refresh threads run no refresh by themselves, though a test sets its screen a rate they
+/// would run at (as [`rig_of_rates`] does, 120 Hz): each paced its next refresh 1000 s out
+/// ([`NEVER_MHZ`]) before the rig was handed over, so the refreshes a test runs
+/// ([`Rig::refresh`]) are its display's only ones, and none runs beside them: two refreshes of
+/// one display at once may tell the guest one change twice with `DISPLAY_CHANGED`
+#[test]
+fn a_rig_s_refresh_threads_run_no_refresh_at_a_rate_a_test_sets() {
+    let rig = Rig::of_displays(2);
+    let at_120 = Mode {
+        refresh_mhz: 120_000,
+        ..MODE
+    };
+    *rig.mode.lock() = at_120;
+    *rig.more[0].0.lock() = at_120;
+    rig.start();
+    // Twelve periods at 120 Hz.
+    std::thread::sleep(Duration::from_millis(100));
+    for display in &rig.device.shared.displays {
+        assert_eq!(display.state.lock().refreshes, 0);
+    }
+    assert_eq!(rig.refreshes.load(Ordering::SeqCst), 0);
 }
 
 /// A dropped device lets its region go once its threads see the end, though its refresh comes
@@ -2073,6 +2463,11 @@ fn a_command_queue_gets_its_own_ring_loop() {
         .store(1, Ordering::SeqCst);
     publish_command_buffer(&rig, QUEUE, 100, 55, true);
 
+    // The guest that armed waits for the interrupt, then takes the record
+    // (`Rig::interrupts_reach`).
+    seen.wait("no vector was raised", |seen| {
+        !seen.vectors.lock().is_empty()
+    });
     // The completion lands on the queue's completion ring, with the submission seqno.
     let done = first_queue_completion(&rig).expect("a CB_COMPLETE on the queue ring");
     assert_eq!(done.header.r#type, RGFX_EVT_CB_COMPLETE);
@@ -4471,6 +4866,123 @@ fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_not
     assert_eq!(taking.routes.lock().len(), 1);
     assert_eq!(*taking.unrouted.lock(), vec![taking.routes.lock()[0].0]);
     assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 0);
+}
+
+/// A guest that took `DOORBELL_ASKS` with its queue `QUEUE`'s create sent while the test holds
+/// the host's lock (QEMU's BQL), so the create's route waits for it inside `route_doorbell` on a
+/// ring-0 thread; the test thread is the lock's owner, as the BQL's holder is. A watchdog ends the
+/// test process where the calls under the lock have not returned within 20 s: a deadlock. The
+/// lock, the create's seqno, and the watchdog's word to stop.
+#[cfg(target_os = "linux")]
+fn routing_under_the_host_s_lock<'a>(
+    taking: &'a Arc<Taking>,
+    rig: &mut Rig,
+    queue: u64,
+) -> (
+    parking_lot::MutexGuard<'a, ()>,
+    u64,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::Builder::new()
+        .name("watchdog".to_owned())
+        .spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(20)).is_err() {
+                eprintln!("the calls under the host's lock never returned: a deadlock");
+                std::process::exit(1);
+            }
+        })
+        .expect("the watchdog starts");
+    let held = taking.host_lock.lock();
+    *taking.host_lock_owner.lock() = Some(std::thread::current().id());
+    let seqno = send_queue_create(rig, queue);
+    assert!(
+        eventually(|| taking.waiting_for_host_lock.load(Ordering::SeqCst) == 1),
+        "the create's route waits for the host's lock"
+    );
+    (held, seqno, done, watchdog)
+}
+
+/// A quiesce the host calls under its lock (QEMU's migration notifier, under the BQL) while a
+/// lane's create waits for that lock inside `route_doorbell` would wait for ever for the lane:
+/// it waits within its bound and is refused, the device left running. Once the host lets its
+/// lock go the create is routed and answered, and a quiesce then stops the device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiesce_while_a_lane_waits_for_the_host_s_lock_is_refused_within_its_bound() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    const WITHIN: Duration = Duration::from_millis(200);
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    rig.device.set_quiesce_within(WITHIN);
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+
+    let asked = now_ns();
+    assert_eq!(rig.device.quiesce(), Err(QuiesceRefused { within: WITHIN }));
+    let waited = Duration::from_nanos(now_ns() - asked);
+    assert!(waited >= WITHIN, "{waited:?}");
+    assert!(!rig.device.is_quiesced(), "left running");
+    assert_eq!(taking.waiting_for_host_lock.load(Ordering::SeqCst), 1);
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    assert_eq!(taking.routes.lock().len(), 1);
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
+    assert!(!rig.device.is_quiesced());
+}
+
+/// A reset that comes while a lane's create waits for the host's lock inside `route_doorbell` is
+/// told to the host only once the lane's job ends, with ring 0's take held meanwhile: a quiesce
+/// the host calls under that lock waits for the take, or for the lane where it tells the reset
+/// itself, within its bound, and is refused, the device left running. Once the host lets its
+/// lock go the ended queue's route goes, and a quiesce, which tells the reset where the control
+/// thread has not, then stops the device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiesce_while_a_reset_waits_for_a_lane_that_waits_for_the_host_s_lock_is_refused() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    const WITHIN: Duration = Duration::from_millis(200);
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    rig.device.set_quiesce_within(WITHIN);
+    let (held, _, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    rig.device.reset();
+
+    let asked = now_ns();
+    assert_eq!(rig.device.quiesce(), Err(QuiesceRefused { within: WITHIN }));
+    let waited = Duration::from_nanos(now_ns() - asked);
+    assert!(waited >= WITHIN, "{waited:?}");
+    assert!(!rig.device.is_quiesced(), "left running");
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(
+        eventually(|| taking.unrouted.lock().len() == 1),
+        "the route the ended queue took is dropped"
+    );
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
 }
 
 /// `mmio_write_taking` writes every register but `DOORBELL` as `mmio_write` does.

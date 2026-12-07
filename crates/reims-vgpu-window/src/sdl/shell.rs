@@ -205,6 +205,7 @@ pub(crate) fn open(window: &Arc<Window>) {
     with_shell(window.id(), |shell| {
         shell.relayout();
         shell.held_changed();
+        shell.tell_filled();
     });
     log::info!(
         target: "reims_vgpu_window",
@@ -311,6 +312,7 @@ pub(crate) fn screens_changed() {
                 os::screens_changed(shell);
             }
             shell.relayout();
+            shell.tell_filled();
         });
     }
 }
@@ -422,6 +424,9 @@ impl Shell {
                 || k == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED.0 =>
             {
                 self.relayout();
+                if k == SDL_EVENT_WINDOW_DISPLAY_CHANGED.0 {
+                    self.tell_filled();
+                }
                 false
             }
             k if k == SDL_EVENT_WINDOW_MAXIMIZED.0 || k == SDL_EVENT_WINDOW_ENTER_FULLSCREEN.0 => {
@@ -552,6 +557,16 @@ impl Shell {
         ));
         // SAFETY: the window is SDL's, on this thread; the title is copied.
         unsafe { SDL_SetWindowTitle(self.sdl, title.as_ptr()) };
+    }
+
+    /// Tells a borderless window the host screen it fills now ([`Window::filled_screen`]), as its
+    /// OS places it ([`os::filled_screen`]): at its opening, when it moves to another screen
+    /// (`SDL_EVENT_WINDOW_DISPLAY_CHANGED`) and when the screens change. A titled window is told
+    /// nothing, and its display offers the rate of the screen it opened on alone.
+    fn tell_filled(&self) {
+        if crate::env::settings().borderless && !self.closed {
+            self.window.fills(os::filled_screen(self));
+        }
     }
 
     /// Lays the image out again over the window's size and scale (the module doc), and tells the

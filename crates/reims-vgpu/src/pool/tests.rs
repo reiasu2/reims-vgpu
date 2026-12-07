@@ -2119,3 +2119,62 @@ fn a_long_takes_zeros_are_written_in_parts_over_its_ranges_alone() {
     assert!(is(&bytes, short.clone(), 0));
     assert!(is(&bytes, short.end..bytes.len(), 0xa5));
 }
+
+/// A snapshot, and its check, of a live piece whose block has no capture is refused; with no
+/// piece, neither is.
+#[test]
+fn a_snapshot_of_a_piece_whose_block_has_no_capture_is_refused() {
+    let host = Arc::new(Host::default());
+    let (pool, _blocks) = pool(range(64), &host, LONG);
+    // No piece: nothing to refuse.
+    assert_eq!(pool.snapshot_check(), Ok(()));
+    assert!(pool.export_snapshot().unwrap().pieces.is_empty());
+    pool.grow(BLOCK_LEN);
+    host.wait_for(1);
+    pool.added(BASE).unwrap();
+    // The host's blocks give no capture, so no load could take the piece's block again at its
+    // GPU address.
+    assert_eq!(pool.snapshot_check(), Err(Error::HostResources));
+    assert_eq!(pool.export_snapshot().err(), Some(Error::HostResources));
+}
+
+#[test]
+fn a_snapshot_load_of_a_piece_with_no_capture_is_refused_before_any_block_is_taken() {
+    let host = Arc::new(Host::default());
+    let (pool, blocks) = pool(range(64), &host, LONG);
+    let snap = PoolSnapshot {
+        serial: 1,
+        pieces: vec![PoolPieceSnapshot {
+            gpa: BASE,
+            len: BLOCK_LEN,
+            gpu_address: 1 << 40,
+            capture: None,
+            bytes: vec![0; usize::try_from(BLOCK_LEN).unwrap()],
+        }],
+        carves: Vec::new(),
+    };
+    assert_eq!(pool.import_snapshot(&snap), Err(Error::InvalidArgument));
+    assert_eq!(blocks.counts(), (0, 0));
+    assert!(host.calls().is_empty());
+    assert!(pool.live().is_empty());
+}
+
+#[test]
+fn a_quiesce_that_finds_the_pool_still_busy_after_5_s_fails() {
+    let host = Arc::new(Host::default());
+    let hand = Arc::new(Hand::default());
+    let (pool, _blocks) = pool_at(range(64), &host, LONG, hand.clock());
+    // The zeroer runs, as far as the pool knows, and the clock passes the 5 s.
+    pool.shared.state.lock().zeroer = true;
+    let mover = {
+        let hand = Arc::clone(&hand);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            hand.on(Duration::from_secs(6));
+        })
+    };
+    assert_eq!(pool.quiesce(), Err(Error::HostResources));
+    mover.join().unwrap();
+    pool.shared.state.lock().zeroer = false;
+    assert_eq!(pool.quiesce(), Ok(()));
+}

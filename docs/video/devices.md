@@ -114,6 +114,14 @@ outside the host decoder's sizes" and "HEVC's range extensions on arm64 guests",
 x86-64 kext carries the same service, but the host lists an x86-64 guest no paravirtual decoder
 or encoder, so it publishes none ("VideoToolbox's paravirtual path on x86-64 guests", below).
 
+With `REIMS_VGPU_TRACE` set, the paravirtual sessions write three events into the host's trace,
+their fields given by `Link::trace` in `paravirt/session.rs`: a decoder's `vtdfrm` as it takes a
+`dfrm`, with its sample's presentation time; its `vtdemt` as its `Demt` hands the picture back,
+with how it landed; and an encoder's `vtefrm` as it takes an `efrm`, with its presentation time.
+With ring 0's takes, which time each `PRESENT_SURFACE` (`r0take`), a traced play lines up the
+decoder's hand-backs and the guest's presents against a recording the guest made, each of its
+frames at its encoder's `vtefrm`.
+
 A decoder session's `Dpba` asks the guest's output buffers for planes on a page and rows of the
 least of 512, 1024, 2048 and 4096 bytes that makes the luma plane's rows whole pages
 (`output_row_alignment` in `paravirt/decoder.rs`, which says what it costs), and a tile session's
@@ -378,9 +386,11 @@ the device info (`GraphicsDevice::with_platform`, in `graphics.rs`):
   `guest/bundle/src/RgfxVideoDriver.cpp`, `PixelRequirement`).
 - **What an encode entry takes**: an `RgfxVideoEncodeCaps` per entry (`encode`): the rate
   controls (a bit each of CQP, CBR and VBR, as the arm's API lists them for the codec's
-  profiles), the most consecutive B pictures, 0 on both arms, whose encoders keep frames in
-  display order, and in `flags`, `RGFX_VIDEO_ENCODE_CAP_IN_PLACE` where the arm codes a frame in
-  place of the last one ("An encode", below): always on VA-API; on NVENC where NVENC says it
+  profiles), the most consecutive B pictures, 0 on both arms, whose encoders make no B pictures
+  of their own, and in `flags`: `RGFX_VIDEO_ENCODE_CAP_REORDERED` on both arms, which take
+  frames in the order a guest's encoder codes them ("An encode", below); and
+  `RGFX_VIDEO_ENCODE_CAP_IN_PLACE` where the arm codes a frame in
+  place of the last one: always on VA-API; on NVENC where NVENC says it
   codes a frame without advancing its state (`NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE`) for every
   profile of the codec, and a session of the codec with a state buffer coded a frame, the frame
   again in its place and a frame after it at the device's start (`checked_in_place`,
@@ -561,7 +571,8 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   entry's sizes, and the buffers the access unit and its result go in. A refusal faults the
   command buffer.
 - **A change of settings** that makes a new sequence (the size, format, profile, level,
-  entropy coder, B pictures, keyframe interval or colour) makes the arm a new encoder, whose
+  entropy coder, B pictures, keyframe interval, colour or `RGFX_VIDEO_ENCODE_REORDERED`) makes
+  the arm a new encoder, whose
   first access unit is a keyframe;
   a change of the bitrates, QPs or frame rate goes to the encoder from the next frame.
   `min_qp`, `max_qp` and a change of `quality` alone are not taken.
@@ -576,6 +587,25 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   declines that copy (said once a session), the planes are read as host bytes, in the surface's
   pages, or, for a plane in a device cache, in a staging buffer the GPU copies it into first, and
   the encoder's upload copies them. The encoder codes the same bytes either way.
+- **Frames in coding order** (`RGFX_VIDEO_ENCODE_REORDERED` in the settings, from a guest that
+  read the caps flag) come in the order the guest's encoder codes them, each at its place in
+  display order, its `frame_index`, at most one frame ahead of its place. The x86-64 guest's
+  driver sends a stream so where macOS's encoder codes B pictures (frame reordering allowed),
+  its places from the order counts the encoder gives each picture
+  ([design.md](../graphics-kext/design.md), "Frames in coding order"). The arm codes each frame
+  as it comes, at its place: an IDR picture at the stream's first frame, a forced keyframe, the
+  keyframe interval, or a place not past its IDR picture's; a reference P picture where its place
+  is past every place since its IDR picture; else a picture nothing predicts from, a B picture
+  between the references before and after it where the profile codes B slices, or a P picture
+  from the last reference (H.264 Baseline). Its order count is its place's (H.264's
+  `pic_order_cnt_lsb` twice its distance from its IDR picture, HEVC's `PicOrderCntVal` that
+  distance), and its SPS says one frame may come out of display order
+  (`max_num_reorder_frames`, `sps_max_num_reorder_pics`), so a decoder puts the frames back in
+  display order. The VA crate's encoder plans the pictures (`EncoderSettings::coding_order`,
+  `CodingOrder` in `crates/reims-vgpu-video/src/codec/encode/gop.rs`); on NVENC the NVIDIA crate
+  plans them the same way, and sets each picture's type, order count and reference flag with
+  NVENC's picture type decision off (`EncodeParams::coding_order`). Without the flag the frames
+  come in display order and the arms code them as before.
 - **A frame coded in place** (`RGFX_VIDEO_ENCODE_IN_PLACE`, from a guest that read the caps
   flag) replaces the last frame, whose access unit the guest drops: it is coded from the
   references the last one was coded from, with its order count, at the QP the settings give
@@ -597,7 +627,10 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   its parameter sets first, and the frame's `RgfxVideoEncodeResult` after it. One past the
   capacity is not written (`RGFX_VIDEO_ENCODE_OVERFLOW`, with the bytes it needed), and the
   next frame is made a keyframe; a frame the hardware fails gets `RGFX_VIDEO_ENCODE_FAILED`.
-  Either way the command buffer completes as any other.
+  Either way the command buffer completes as any other. On the x86-64 guest, the driver writes
+  an HEVC-with-alpha stream's colour layer's VPS again, as one of two layers, before macOS's
+  encoder takes the access unit ([design.md](../graphics-kext/design.md), "HEVC with alpha: the
+  colour layer's VPS is written as one of two layers").
 - **The command buffer's later work, and its completion, wait** for the session's event to
   reach the value the encode signals once its result is written.
 
@@ -618,6 +651,31 @@ Both run in reims-vgpu's host video session (`graphics/video_host.rs`, [backends
 in host bytes, and the session copies it into the cache on a runtime queue. Each session counts
 how its pictures landed, and logs the counts at its end ([vaapi.md](vaapi.md), "The
 reims-graphics device").
+
+An arm64 guest's VideoToolbox sessions end with such a line too, at info, from what the session
+and the arm already know, with no query of the hardware: totals, statuses and causes alone.
+A decoder session's (`paravirt::decoder`'s module doc, "Its counts") says its frames landed, by
+what wrote each picture into the surface the guest lent (the hardware, the device's GPU's copy or
+gather, or the CPU's copy, as the arm's decoder answers it: `paravirt::LandedBy`), dropped with
+no picture decoded, failed by cause (no buffer lent in time, the guest's buffer refused, a sample
+that does not read, no decoder opened, the decoder's failure) with their statuses, and answered
+with no decoder; its emits the guest did not answer, a start it refused, its tiles, and the time
+the arm's decodes took. Its form, the numbers an example's:
+
+```
+hardware video: a VideoToolbox decoder session of HEVC ended after 1200 frames: landed 1198
+(1198 by the device's GPU); 0 dropped with no picture decoded; 2 failed (2 failed by the
+decoder (-12911 x2)); 0 answered with no decoder; 0 emits the guest did not answer; 3.120 ms
+each in the decoder, 9.400 ms at most; no buffer without its picture handed the guest
+```
+
+An encoder session's (`paravirt::encoder`'s module doc) says its frames emitted with a sample,
+dropped by the encoder, failed by the encoder or at the stream's format description, refused at
+their take, answered with no encoder, lost at a flush, replaced while waiting, and held by the
+encoder at its end; its emits the guest did not answer, a start and property sets it refused, and
+the time the arm's encodes took. How each source frame reached the encoder (the GPU's copy or the
+CPU's) is counted per boot, not per session (`video-vt-frames-gpu-copied` and
+`video-vt-frames-cpu-copied` on a Mac host).
 
 ## A stream outside the host decoder's sizes
 
@@ -653,6 +711,46 @@ H.264 at 32x32, HEVC Main at 128x128 and Main 10 at 128x96, each under the 3090'
 and `NVDEC decodes HEVC 4:2:0 from 144x144, not ...`, and the guest decoded each stream's 30
 pictures in software, every one the same as a decode that allows no hardware decoder; H.264 and
 HEVC Main at 640x360 decoded in hardware, every picture the same.
+
+## A picture whose reference is missing
+
+A picture predicts from a reference the session's decoder does not hold where a VideoToolbox
+decoder session starts past its stream's random access point, as a guest's player may start a
+new session in the middle of a stream it plays: each H.264 or HEVC picture before the next IDR
+or IRAP picture, each VP9 or AV1 frame before the next key frame, and in HEVC each picture after
+one that did not decode, before the next IRAP picture. The video crate's codec modules refuse
+such a picture before any of it reaches the hardware (`Error::MissingReference`, and HEVC's
+`Error::Unrecovered`), and the arms answer it as one (`BackendError::MissingReference`: on
+VA-API and NVDEC for every codec; on a Mac host, where the host's VideoToolbox answers −17694
+itself).
+
+On an arm64 guest, every arm answers it the same way for every codec
+(`reims_vgpu_video::paravirt`'s `decoder`, `graphics/vt.rs`; **read**):
+- the session emits the frame (`Demt`) with `kVTVideoDecoderReferenceMissingErr` (−17694),
+  `kVTDecodeInfo_FrameDropped` set and no image, names the guest's buffer unused (`Dfub`), and
+  answers the frame's `dfrm` noErr;
+- the next decode is handed the record's parameter sets again, and from the random access point
+  on each picture lands;
+- each such picture is counted (`vt-decode-reference-missing`, logged at info once a boot) and
+  no decode failed (`vt-decode-failed` does not move), and the session's end line counts it
+  dropped with its status (`2 dropped with no picture decoded (2 with a status: -17694 x2)`).
+
+Before, the host failed such a frame: −12909 (`kVTVideoDecoderBadDataErr`), but VP9's on VA-API
+and a Mac host's −17694, which it failed −12911 (`kVTVideoDecoderMalfunctionErr`).
+
+A Mac's hardware decoders answer such a picture each their own way:
+- H.264: no error, and an image decoded against a reference of zeros, which shows green
+  (**measured**, "A Mac's picture of an H.264 stream started at a P picture", in "A decode"
+  above);
+- HEVC: −12909 or −17694, and no image (**measured**, "A picture the stream's random access
+  skips", in "A decode" above);
+- VP9 and AV1: not measured. Apple's VP9 decoder is supplemental, and the Mac of 2019 the
+  answers above were measured on has no AV1 decoder.
+
+So ours differs from a Mac's for H.264, which a Mac decodes against zeros, and for HEVC where a
+Mac answers −12909: an accepted difference ([bugs.md](bugs.md), D37). The x86-64 guests' route
+(AppleGVA's decoders over the device's decode ops) is unchanged: such a picture lands nothing,
+its command buffer completing as any ("A decode", above).
 
 ## HEVC's range extensions on arm64 guests
 

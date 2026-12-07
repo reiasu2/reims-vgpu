@@ -61,10 +61,23 @@ struct RgfxRoom {
 // starts at RGFX_ALLOCATIONS_OFFSET + i * rgfxScanoutRoomOf(count), as the host lays them out, and
 // lies inside the scanout span the region holds (rgfxScanoutRoom). With one display it is that
 // span itself, as it was before displays had rooms. A display past the count has no room.
+//
+// Where the framebuffer took DISPLAY_CONNECT (`connect`), display 0's room is that whole span, as
+// on a device of one display, and display i of 1 and up has RGFX_SCANOUTS_ROOM bytes of BAR 5, at
+// region offset RGFX_SCANOUTS_OFFSET + (i - 1) * RGFX_SCANOUTS_ROOM (the host's
+// display::ScanoutRoom::connected), whichever displays are connected.
 inline RgfxRoom rgfxDisplayRoom(uint64_t regionSize, uint64_t cursorBytes, uint32_t display,
-                                uint32_t count)
+                                uint32_t count, bool connect = false)
 {
 	const uint64_t whole = rgfxScanoutRoom(regionSize, cursorBytes);
+	if (connect && display > 0) {
+		const uint64_t at =
+		    RGFX_SCANOUTS_OFFSET + static_cast<uint64_t>(display - 1) * RGFX_SCANOUTS_ROOM;
+		const uint64_t room = RGFX_SCANOUTS_ROOM;
+		return {at, display < count && display < RGFX_DISPLAYS_MAX ? room : 0};
+	}
+	if (connect)
+		return {RGFX_ALLOCATIONS_OFFSET, whole};
 	if (count <= 1)
 		return {RGFX_ALLOCATIONS_OFFSET, display == 0 ? whole : 0};
 	const uint64_t each = rgfxScanoutRoomOf(count);
@@ -183,6 +196,30 @@ struct RgfxDisplayRefresh {
 		return displays;
 	}
 };
+
+// The controller a display's framebuffer joins: the IOFBDependentID and IOFBDependentIndex it
+// publishes (ReimsGraphics::publishFramebuffer). IOGraphics makes one controller of the
+// framebuffers of a dependent ID. Without DISPLAY_CONNECT no display is plugged in or out, and
+// every framebuffer is the device's controller's (`deviceId`, display 0's framebuffer's registry
+// ID), at its display's index, as a Mac's GPU numbers its own. Where the framebuffer took
+// DISPLAY_CONNECT, each display's framebuffer is a controller of its own (`ownId`, its own
+// registry ID, at index 0), so that a plug or an unplug of one display leaves the others'
+// IODisplayConnect as it was: with one controller, display 0's IODisplayConnect was made anew at
+// each plug and unplug of display 1, though only display 1's connect interrupt fired, and
+// display 0's flips stopped for 1.1 to 1.2 s each time (measured on macOS 26.7.2 on a Linux host
+// with an RTX 3090).
+struct RgfxDependent {
+	uint64_t id;
+	uint32_t index;
+};
+
+inline RgfxDependent rgfxDependentOf(uint64_t deviceId, uint64_t ownId, uint32_t display,
+                                     bool connect)
+{
+	if (connect)
+		return {ownId, 0};
+	return {deviceId, display};
+}
 
 // The index a display pipe client associates (RgfxDisplayPipeUserClient, selector 0) that names no
 // framebuffer: IOPresentment's for a framebuffer it found without IOAccelIndex.

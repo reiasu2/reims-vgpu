@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 pub const REPO: &str = "https://github.com/reims-go/reims-util";
 /// The commit [`install`] installs.
-pub const REV: &str = "c363a029b1a9bce696184b3247e6465aa11321bc";
+pub const REV: &str = "3c6d7c49c2382133a6c3897357bb12cbacdc4a6d";
 
 /// The reims-util binary: `REIMS_CTL_UTIL`, else the one beside reims-ctl, where both are
 /// installed, else the first on PATH.
@@ -129,6 +129,19 @@ pub fn stale(bin: &Path) -> Option<String> {
     })
 }
 
+/// [`stale`]'s note of the reims-util reims-ctl runs ([`binary`]), where it has one.
+pub fn stale_note() -> Option<String> {
+    binary().ok().and_then(|b| stale(&b))
+}
+
+/// What a warning of an OpenCore image's failed renewal says before its `reims-ctl
+/// update-opencore NAME`: where `stale`, [`stale`]'s note of the reims-util reims-ctl runs, says
+/// it is from another commit than [`REV`], that note and "then", since update-opencore runs the
+/// same reims-util and would fail as the renewal did; else nothing.
+pub fn before_update_opencore(stale: Option<&str>) -> String {
+    stale.map(|n| format!("{n}; then ")).unwrap_or_default()
+}
+
 /// `reims-util --version`: "reims-util 0.1.0".
 pub fn version(bin: &Path) -> Option<String> {
     let o = Command::new(bin).arg("--version").output().ok()?;
@@ -190,18 +203,44 @@ impl Version {
         self.name.rsplit(' ').next().unwrap_or_default()
     }
 
-    /// Whether Apple has full installers for it, which an offline installer holds: macOS 11 and
-    /// later.
-    pub fn has_offline(&self) -> bool {
-        major(self.number()) >= 11
+    /// Its name without "macOS " and its number: "Big Sur".
+    pub fn short_name(&self) -> &str {
+        let n = self.name.strip_prefix("macOS ").unwrap_or(&self.name);
+        n.strip_suffix(self.number()).unwrap_or(n).trim()
     }
 }
 
-/// The versions there are installers for, newest first. reims-util knows them without the
-/// network.
-pub fn versions() -> Result<Vec<Version>> {
+/// The oldest macOS reims-ctl downloads, by its major number: macOS 11, Big Sur. reims-util
+/// lists older ones too (10.13 to 10.15), which reims-ctl neither offers nor downloads. An
+/// installer or disk of the user's own is used whatever macOS it holds.
+pub const OLDEST_DOWNLOAD: u32 = 11;
+
+/// Whether reims-ctl downloads macOS `version` ("26", "10.15", "10.15.7"): macOS 11 and later.
+pub fn downloads(version: &str) -> bool {
+    major(version) >= OLDEST_DOWNLOAD
+}
+
+/// What a create says as it refuses to download macOS `version`, one below 11.
+pub fn not_downloaded(version: &str) -> String {
+    format!("reims-ctl downloads macOS {OLDEST_DOWNLOAD} and later, not macOS {version}")
+}
+
+/// Every version reims-util has installers for, newest first, as `online-installer list` gives
+/// them, macOS below 11 among them. reims-util knows them without the network.
+pub fn listed() -> Result<Vec<Version>> {
     let r = run(&["online-installer".as_ref(), "list".as_ref()], &mut |_| {})?;
     serde_json::from_value(r).context("read reims-util's list of versions")
+}
+
+/// The versions reims-ctl downloads, newest first: those of reims-util's list it downloads
+/// ([`downloadable`]). The interface offers these, and its first is the newest.
+pub fn versions() -> Result<Vec<Version>> {
+    Ok(downloadable(listed()?))
+}
+
+/// Of `list`, the versions reims-ctl downloads ([`downloads`]), in their order.
+fn downloadable(list: Vec<Version>) -> Vec<Version> {
+    list.into_iter().filter(|v| downloads(v.number())).collect()
 }
 
 /// macOS to download for a new VM.
@@ -247,8 +286,8 @@ pub fn installer(d: &Download, progress: &mut dyn FnMut(&str)) -> Result<Install
     let v = d.version.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("list") {
         bail!(
-            "give the macOS to download: a name (tahoe), a number (26) or latest; \
-             reims-util online-installer list lists them"
+            "give the macOS to download, macOS {OLDEST_DOWNLOAD} or later: a name (tahoe), a \
+             number (26) or latest"
         );
     }
     let dir = paths::installers_dir();
@@ -329,67 +368,101 @@ fn add_kexts(set: &[Kext], bundles: &[PathBuf]) -> Result<Vec<String>> {
 /// Makes an OpenCore image at `image`, with `OVMF_CODE.fd` and `OVMF_VARS.fd` beside it, for a VM
 /// whose network card is `mac`, which becomes its ROM, as a Mac's ROM is its first network
 /// card's address, and which installs macOS `version` where it is known; `kexts` adds kexts
-/// ([`kext_args`]).
+/// ([`kext_args`]), and `prev_lang` sets the installer's language where it is not empty
+/// ([`lang_args`]).
 pub fn opencore(
     image: &Path,
     mac: &str,
     version: Option<&str>,
     kexts: &[String],
+    prev_lang: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut args = vec!["--rom", mac];
-    if let Some(m) = version.and_then(model_for) {
-        args.extend(["--model", m]);
-    }
-    args.extend(kexts.iter().map(String::as_str));
+    let args = opencore_args(mac, version, kexts, prev_lang);
     make_opencore(image, &args, None, progress)
+}
+
+/// The arguments that make a new Mac's image: [`opencore`]'s.
+fn opencore_args(
+    mac: &str,
+    version: Option<&str>,
+    kexts: &[String],
+    prev_lang: &str,
+) -> Vec<String> {
+    let mut args = vec!["--rom".to_string(), mac.to_string()];
+    if let Some(m) = version.and_then(model_for) {
+        args.extend(["--model".to_string(), m.to_string()]);
+    }
+    lang_args(&mut args, prev_lang);
+    args.extend(kexts.iter().cloned());
+    args
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, for a VM that has its OVMF: no
 /// OVMF is written. `show_picker` shows OpenCore's boot picker at each start, which reims-util
-/// hides by default; `kexts` adds kexts ([`kext_args`]).
+/// hides by default; `kexts` adds kexts ([`kext_args`]), and `prev_lang` sets the installer's
+/// language where it is not empty ([`lang_args`]).
 pub fn opencore_as(
     image: &Path,
     id: &Identity,
     show_picker: bool,
     kexts: &[String],
+    prev_lang: &str,
     preboot_input: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut args = identity_args(id);
-    args.push("--no-ovmf");
+    let mut args = identity_args(id, prev_lang);
+    args.push("--no-ovmf".to_string());
     if show_picker {
-        args.push("--show-picker");
+        args.push("--show-picker".to_string());
     }
-    args.extend(kexts.iter().map(String::as_str));
+    args.extend(kexts.iter().cloned());
     make_opencore(image, &args, preboot_input, progress)
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, with `OVMF_CODE.fd` and
 /// `OVMF_VARS.fd` beside it, for a new VM whose disk's macOS ran on that Mac; `kexts` adds kexts
-/// ([`kext_args`]).
+/// ([`kext_args`]), and `prev_lang` sets the installer's language where it is not empty
+/// ([`lang_args`]).
 pub fn opencore_presenting(
     image: &Path,
     id: &Identity,
     kexts: &[String],
+    prev_lang: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut args = identity_args(id);
-    args.extend(kexts.iter().map(String::as_str));
+    let mut args = identity_args(id, prev_lang);
+    args.extend(kexts.iter().cloned());
     make_opencore(image, &args, None, progress)
 }
 
-/// The arguments that make reims-util's image present the Mac `id`.
-fn identity_args(id: &Identity) -> Vec<&str> {
-    vec![
+/// The arguments that make reims-util's image present the Mac `id`, in the installer's language
+/// `prev_lang` where it is set ([`lang_args`]).
+fn identity_args(id: &Identity, prev_lang: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--model", &id.model, "--serial", &id.serial, "--mlb", &id.mlb, "--uuid", &id.uuid,
         "--rom", &id.rom,
     ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    lang_args(&mut args, prev_lang);
+    args
+}
+
+/// Adds reims-util's `--prev-lang` and its value to `args` where `prev_lang` holds one, as
+/// NVRAM's prev-lang:kbd holds it (`en-US:0`, `zh-Hans:252`): the installer starts in that
+/// language. Empty leaves it unset, so the installer asks which language to use.
+fn lang_args(args: &mut Vec<String>, prev_lang: &str) {
+    let lang = prev_lang.trim();
+    if !lang.is_empty() {
+        args.extend(["--prev-lang".to_string(), lang.to_string()]);
+    }
 }
 
 fn make_opencore(
     image: &Path,
-    args: &[&str],
+    args: &[String],
     preboot_input: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
@@ -718,6 +791,19 @@ mod tests {
         assert_eq!(stale(&bin), None);
     }
 
+    /// A failed renewal's warning ends in `reims-ctl update-opencore NAME`; where the reims-util
+    /// reims-ctl runs is stale, it names first what installs the one reims-ctl pins, since
+    /// update-opencore runs the same reims-util.
+    #[test]
+    fn a_failed_renewal_names_a_stale_reims_util_s_fix_first() {
+        assert_eq!(before_update_opencore(None), "");
+        let note = "/u/bin/reims-util is reims-util's commit 7867384, not 0c13352, the one this \
+                    reims-ctl runs: reims-ctl update installs it";
+        let first = before_update_opencore(Some(note));
+        assert!(first.starts_with(note), "{first}");
+        assert!(first.ends_with("; then "), "{first}");
+    }
+
     #[test]
     fn old_macos_gets_a_model_that_runs_it() {
         assert_eq!(model_for("10.13"), Some("iMacPro1,1"));
@@ -770,14 +856,47 @@ mod tests {
     fn versions_read_reims_utils_list() {
         let list: Vec<Version> = serde_json::from_str(
             r#"[{"name":"macOS Tahoe 26","slug":"tahoe","board_id":"Mac-CFF7D910A743CAAF"},
-                {"name":"macOS Catalina 10.15","slug":"catalina","board_id":"Mac-00BE6ED71E35EB86"}]"#,
+                {"name":"macOS High Sierra 10.13","slug":"high-sierra","board_id":"Mac-7BA5B2D9E42DDD94"}]"#,
         )
         .unwrap();
         assert_eq!(list[0].slug, "tahoe");
         assert_eq!(list[0].number(), "26");
-        assert!(list[0].has_offline());
-        assert_eq!(list[1].number(), "10.15");
-        assert!(!list[1].has_offline());
+        assert_eq!(list[0].short_name(), "Tahoe");
+        assert_eq!(list[1].number(), "10.13");
+        assert_eq!(list[1].short_name(), "High Sierra");
+    }
+
+    /// reims-ctl downloads macOS 11 and later: of reims-util's list, which runs from 26 down to
+    /// 10.13, it keeps 11 and later, newest first, and refuses the rest by their number.
+    #[test]
+    fn only_macos_11_and_later_is_downloaded() {
+        let v = |name: &str, slug: &str| Version {
+            name: name.into(),
+            slug: slug.into(),
+        };
+        let list = vec![
+            v("macOS Tahoe 26", "tahoe"),
+            v("macOS Big Sur 11", "big-sur"),
+            v("macOS Catalina 10.15", "catalina"),
+            v("macOS High Sierra 10.13", "high-sierra"),
+        ];
+        let kept: Vec<_> = downloadable(list).into_iter().map(|v| v.slug).collect();
+        assert_eq!(kept, ["tahoe", "big-sur"]);
+        for (version, downloaded) in [
+            ("26", true),
+            ("26.6.2", true),
+            ("11", true),
+            ("11.7.11", true),
+            ("10.15", false),
+            ("10.15.7", false),
+            ("10.13", false),
+        ] {
+            assert_eq!(downloads(version), downloaded, "{version}");
+        }
+        assert_eq!(
+            not_downloaded("10.15"),
+            "reims-ctl downloads macOS 11 and later, not macOS 10.15"
+        );
     }
 
     /// Each kext of the set is added in its order, by its bundle's path and its bounds; a path
@@ -845,6 +964,87 @@ mod tests {
         assert_eq!(lower_first("OVMF's code"), "OVMF's code");
         assert_eq!(size(6_200_000), "7 MB");
         assert_eq!(size(1_100_000_000), "1.1 GB");
+    }
+
+    /// The installer's language reaches reims-util as `--prev-lang` where one is set; where none
+    /// is, the argument is not passed, and the installer asks which language to use.
+    #[test]
+    fn the_installers_language_is_passed_where_set() {
+        let id = Identity {
+            model: "iMac20,1".into(),
+            serial: "C02D40VEPN5T".into(),
+            mlb: "C02029100GU0000JA".into(),
+            uuid: "4A2B8C1D-0E3F-4A5B-8C6D-7E8F9A0B1C2D".into(),
+            rom: "525400010203".into(),
+        };
+        assert_eq!(
+            identity_args(&id, "zh-Hans:252"),
+            [
+                "--model",
+                "iMac20,1",
+                "--serial",
+                "C02D40VEPN5T",
+                "--mlb",
+                "C02029100GU0000JA",
+                "--uuid",
+                "4A2B8C1D-0E3F-4A5B-8C6D-7E8F9A0B1C2D",
+                "--rom",
+                "525400010203",
+                "--prev-lang",
+                "zh-Hans:252",
+            ]
+        );
+        assert_eq!(identity_args(&id, "").len(), 10);
+        assert!(!identity_args(&id, " ").iter().any(|a| a == "--prev-lang"));
+        assert_eq!(
+            opencore_args("52:54:00:12:34:56", None, &[], "en-US:0"),
+            ["--rom", "52:54:00:12:34:56", "--prev-lang", "en-US:0"]
+        );
+        let none = opencore_args("52:54:00:12:34:56", Some("26"), &[], "");
+        assert!(!none.contains(&"--prev-lang".to_string()), "{none:?}");
+    }
+
+    /// A made image passes the language to reims-util where one is set, and passes none where
+    /// none is.
+    #[test]
+    fn a_made_image_passes_the_installers_language() {
+        let env = crate::testenv::Env::new("util-prev-lang");
+        let log = env.root.join("args");
+        let bin = crate::testenv::program(
+            &env.root.join("reims-util"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+                log.display()
+            ),
+        );
+        env.set("REIMS_CTL_UTIL", &bin);
+        let image = env.root.join("opencore.qcow2");
+        opencore(
+            &image,
+            "52:54:00:12:34:56",
+            None,
+            &[],
+            "en-US:0",
+            &mut |_| {},
+        )
+        .unwrap();
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [
+                "--json",
+                "opencore",
+                "-o",
+                image.to_str().unwrap(),
+                "--rom",
+                "52:54:00:12:34:56",
+                "--prev-lang",
+                "en-US:0",
+            ]
+        );
+        opencore(&image, "52:54:00:12:34:56", None, &[], "", &mut |_| {}).unwrap();
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(!said.lines().any(|a| a == "--prev-lang"), "{said}");
     }
 
     /// A stand-in for reims-util that prints `lines` and exits with `code`.

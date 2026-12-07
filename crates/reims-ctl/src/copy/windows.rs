@@ -1,6 +1,7 @@
 //! [`super`]'s file system calls on Windows: a block clone (FSCTL_DUPLICATE_EXTENTS_TO_FILE)
 //! where the file system makes them, as ReFS does (a Dev Drive among it), and sparse files for
-//! the holes of a full copy, which NTFS keeps.
+//! the holes of a full copy, which NTFS keeps, and plain files where the volume keeps no sparse
+//! files, as exFAT and FAT32 do.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -17,6 +18,9 @@ pub(super) const UNSUPPORTED: &[i32] = &[1, 50];
 
 /// A volume's flag for block clones (winnt.h).
 const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+
+/// A volume's flag for sparse files (winnt.h).
+const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x0000_0040;
 
 /// The most one clone call takes: a gigabyte, a whole number of any volume's clusters.
 const CLONE_CHUNK: u64 = 1 << 30;
@@ -46,15 +50,19 @@ fn control<I, O>(f: &File, code: u32, input: Option<&I>, output: &mut [O]) -> io
     }
 }
 
-/// `dst`, made empty and sparse, so the blocks a full copy leaves unwritten are holes.
-pub(super) fn create(_from: &File, dst: &Path) -> io::Result<File> {
+/// `dst`, made empty and sparse, so the blocks a full copy leaves unwritten are holes, and
+/// whether it is sparse: a plain file where its volume refuses FSCTL_SET_SPARSE and its flags
+/// say it keeps no sparse files ([`super::sparse_or_plain`]), as exFAT's and FAT32's do.
+pub(super) fn create(_from: &File, dst: &Path) -> io::Result<(File, bool)> {
     let f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(dst)?;
-    set_sparse(&f)?;
-    Ok(f)
+    let sparse = super::sparse_or_plain(set_sparse(&f), || {
+        volume(&f).map(|(_, flags)| flags & FILE_SUPPORTS_SPARSE_FILES != 0)
+    })?;
+    Ok((f, sparse))
 }
 
 /// Makes `f` sparse: NTFS leaves the parts of a sparse file never written unallocated, where it
@@ -125,7 +133,7 @@ pub(super) fn clone(src: &Path, dst: &Path) -> io::Result<()> {
         DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
     };
     let from = File::open(src)?;
-    let to = create(&from, dst)?;
+    let (to, _) = create(&from, dst)?;
     let ((from_volume, flags), (to_volume, _)) = (volume(&from)?, volume(&to)?);
     if from_volume != to_volume {
         return Err(io::Error::from_raw_os_error(APART[0]));
@@ -154,7 +162,7 @@ pub(super) fn clone(src: &Path, dst: &Path) -> io::Result<()> {
 /// The parts of `f`, `len` bytes long, that a full copy reads: all of it. NTFS's allocated ranges
 /// (FSCTL_QUERY_ALLOCATED_RANGES) left out data just written: a test's sparse source, asked
 /// just after it was written, came back without the range written first, so its copy was zeros
-/// there (job m3-max-32291 on the mini, 2026-11-15; job 32290 of the same code got the range).
+/// there (job m3-max-32291 on Windows 11, 2026-11-15; job 32290 of the same code got the range).
 /// [`super::full`] leaves the blocks of zeros it reads holes, so a copy is as sparse either way.
 pub(super) fn data_ranges(_f: &File, len: u64) -> Vec<(u64, u64)> {
     if len == 0 { Vec::new() } else { vec![(0, len)] }

@@ -1,0 +1,87 @@
+# Reims OS's settings: what it adds to an installed system's base that is a file, a unit or a
+# hook, owned by this package and replaced by its updates.
+#
+# It owns:
+# - /usr/lib/reimsos/reimsos-migrate, the runner of the migrations, what an update changes that
+#   a package can't express, and /usr/lib/reimsos/migrations, the migrations, NNNN-name, from
+#   0001, which changes nothing and starts the record; 0002 puts every person's account in the
+#   kvm group, as the installer does since; 0003 sets Reims OS's boot splash, as the installer
+#   does since;
+# - reimsos-migrate.service, which runs them at the start after an update, before any login,
+#   enabled by its link in /usr/lib/systemd/system/multi-user.target.wants, and the pacman hook
+#   that queues them;
+# - /usr/lib/reimsos/version, Reims OS's version, which reimsos-version prints;
+# - the system's name: /usr/lib/reimsos/os-release, Reims OS's os-release with that version, and
+#   the pacman hook that copies it to /etc/os-release and names Reims OS in /etc/lsb-release and
+#   /etc/issue, after the packages that write them and after CachyOS's hooks that name CachyOS
+#   there (reimsos-branding);
+# - /etc/systemd/system-generators/drm-module-awaiter-generator, which takes the place of
+#   cachyos-drm-awaiter's generator of that name and runs it, less its waits for GPU drivers
+#   built into the kernel, which never end and start emergency mode.
+# - /usr/lib/systemd/user/reims-ctl-.scope.d, drop-ins for the systemd user scope reims-ctl runs
+#   each VM's QEMU in, reims-ctl-NAME.scope (systemd reads a drop-in directory of each prefix of
+#   a unit's name up to a dash): systemd-oomd chooses the VM last (10-reimsos-oomd.conf), the
+#   guest's RAM stays out of swap (10-reimsos-swap.conf), and a stopped scope gives QEMU's exit
+#   the time it may take (10-reimsos-stop.conf).
+#   A file of the same name in /etc/systemd/user/reims-ctl-.scope.d takes the place of one.
+# - /etc/profile.d/reimsos-session.sh, which lets the sway session start where its renderer would
+#   run on the CPU (a GPU no driver here runs, a VM with no GPU);
+# - /usr/share/plymouth/themes/reimsos, the boot splash: reims-vgpu's mark from reims-vgpu.com's
+#   brand images (reims-vgpu-mark-512.png, as the site has it), on black, which the installer
+#   sets as plymouth's theme (plymouthcfg@reimsos);
+# - /etc/sway/config.d/60-reimsos.conf, the sway session's background: that mark, centred on
+#   black, which sway draws through swaybg (the installer installs it with the session).
+# The record of the last migration run, /var/lib/reimsos/migration, is the runner's file, not
+# the package's: its install script writes it at a fresh install (reimsos-settings.install).
+#
+# os/build-pkgs.sh builds it, setting REIMSOS_PKGVER and REIMSOS_VERSION from the commit; the
+# files it installs are those beside this file.
+
+pkgname=reimsos-settings
+pkgver=${REIMSOS_PKGVER:?os/build-pkgs.sh sets REIMSOS_PKGVER}
+pkgrel=1
+pkgdesc="Reims OS's settings, its migrations with their runner, its version and its name"
+arch=(any)
+license=('GPL-2.0-or-later OR GPL-3.0-or-later OR LGPL-3.0-or-later')
+depends=(bash coreutils sed util-linux systemd shadow)
+install=reimsos-settings.install
+
+package() {
+    local here=$startdir lib=$pkgdir/usr/lib m
+    [[ ${REIMSOS_VERSION:-} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9a-f]{7}$ ]] ||
+        { echo "REIMSOS_VERSION is '${REIMSOS_VERSION:-}', not yyyy-mm-dd.sha7" >&2; return 1; }
+
+    install -Dm755 "$here/reimsos-migrate" "$lib/reimsos/reimsos-migrate"
+    install -dm755 "$lib/reimsos/migrations"
+    for m in "$here"/migrations/[0-9][0-9][0-9][0-9]-*; do
+        install -m755 "$m" "$lib/reimsos/migrations/"
+    done
+    install -Dm644 "$here/reimsos-migrate.service" "$lib/systemd/system/reimsos-migrate.service"
+    install -dm755 "$lib/systemd/system/multi-user.target.wants"
+    ln -s ../reimsos-migrate.service "$lib/systemd/system/multi-user.target.wants/"
+    install -Dm644 "$here/reimsos-migrate.hook" "$pkgdir/usr/share/libalpm/hooks/reimsos-migrate.hook"
+    install -dm755 "$pkgdir/var/lib/reimsos"
+
+    printf '%s\n' "$REIMSOS_VERSION" > "$lib/reimsos/version"
+    chmod 644 "$lib/reimsos/version"
+    install -Dm755 "$here/reimsos-version" "$pkgdir/usr/bin/reimsos-version"
+
+    printf '%s\n' 'NAME="Reims OS"' 'PRETTY_NAME="Reims OS"' 'ID=reimsos' 'ID_LIKE=arch' \
+        'BUILD_ID=rolling' "VERSION_ID=$REIMSOS_VERSION" \
+        'HOME_URL="https://github.com/steelbrain/reims-vgpu"' > "$lib/reimsos/os-release"
+    chmod 644 "$lib/reimsos/os-release"
+    install -Dm755 "$here/reimsos-branding" "$lib/reimsos/reimsos-branding"
+    install -Dm644 "$here/reimsos-branding.hook" "$pkgdir/usr/share/libalpm/hooks/reimsos-branding.hook"
+    install -Dm755 "$here/drm-module-awaiter-generator" \
+        "$pkgdir/etc/systemd/system-generators/drm-module-awaiter-generator"
+    install -dm755 "$lib/systemd/user/reims-ctl-.scope.d"
+    for m in "$here"/reims-ctl-.scope.d/*.conf; do
+        install -m644 "$m" "$lib/systemd/user/reims-ctl-.scope.d/"
+    done
+    install -Dm644 "$here/reimsos-session.sh" "$pkgdir/etc/profile.d/reimsos-session.sh"
+    install -dm755 "$pkgdir/usr/share/plymouth/themes/reimsos"
+    for m in reimsos.plymouth reimsos.script reims-vgpu-mark-512.png; do
+        install -m644 "$here/plymouth/$m" "$pkgdir/usr/share/plymouth/themes/reimsos/"
+    done
+    install -Dm644 "$here/sway/60-reimsos.conf" "$pkgdir/etc/sway/config.d/60-reimsos.conf"
+}

@@ -138,7 +138,6 @@ pub(crate) struct HeldRef {
     serial: u64,
 }
 
-/// A context's block.
 /// Serializable snapshot of a single Private GPU-address block and its VRAM contents.
 #[derive(Clone, Debug)]
 pub(crate) struct PrivateBlockSnapshot {
@@ -157,6 +156,7 @@ pub(crate) struct PrivateBlocksSnapshot {
     pub(crate) blocks: Vec<PrivateBlockSnapshot>,
 }
 
+/// A context's block.
 #[derive(Debug)]
 struct Held {
     context: u32,
@@ -453,8 +453,45 @@ impl PrivateBlocks {
         }
     }
 
-    /// The device's reset: every take not yet answered ends unanswered, and every block is freed
-    /// at once, its objects already dropped.
+    /// The capture of the held block at `gpu_address`, `block` the source's block it is, which a
+    /// load takes it again at that address by; `None` on a ledger with no source, whose block is
+    /// addresses alone, which a load keeps. A source's block is device memory at its own GPU
+    /// address, which the guest's objects in it hold, and a load that took another block would
+    /// hand them different addresses: refused, with an error line, where the source gives no
+    /// capture, or the block is none of the source's.
+    fn block_capture(
+        &self,
+        gpu_address: u64,
+        block: Option<BlockId>,
+    ) -> Result<Option<super::BlockCapture>, super::Error> {
+        let Some(source) = &self.inner.source else {
+            return Ok(None);
+        };
+        match block.and_then(|block| source.capture_block(block)) {
+            Some(capture) => Ok(Some(capture)),
+            None => {
+                log::error!(
+                    "private blocks: snapshot refused: the block at GPU address {gpu_address:#x} \
+                     has no capture, so no load could take it again at that address"
+                );
+                Err(super::Error::HostResources)
+            }
+        }
+    }
+
+    /// Whether the held blocks as they are now pass a snapshot's refusal of a block with no
+    /// capture ([`Self::export_snapshot`]): refused, with its error line, at the first. Waits for
+    /// the ledger's state lock alone.
+    pub(crate) fn snapshot_check(&self) -> Result<(), super::Error> {
+        let st = self.inner.state.lock();
+        for (&gpu_address, held) in &st.held {
+            if !held.going {
+                self.block_capture(gpu_address, held.block)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Waits until in-flight private take workers are idle, then exports all held Private blocks + VRAM.
     pub(crate) fn export_snapshot(&self) -> Result<PrivateBlocksSnapshot, super::Error> {
         let deadline = (self.inner.now)().saturating_add(Duration::from_secs(5));
@@ -467,6 +504,10 @@ impl PrivateBlocks {
                 break;
             }
             if (self.inner.now)() >= deadline {
+                log::error!(
+                    "private blocks: snapshot refused: the contexts' takes were still busy after \
+                     5 s"
+                );
                 return Err(super::Error::HostResources);
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -480,19 +521,22 @@ impl PrivateBlocks {
                 .collect()
         };
         let serial = self.inner.state.lock().serial;
+        // Every block's capture is read first, and where one has none the save is refused
+        // before any block is read back.
+        let mut captures = Vec::with_capacity(entries.len());
+        for &(gpu_address, _, _, _, block_id) in &entries {
+            captures.push(self.block_capture(gpu_address, block_id)?);
+        }
         let mut blocks = Vec::with_capacity(entries.len());
-        for (gpu_address, context, len, bserial, block_id) in entries {
-            let (capture, bytes) = match (&self.inner.source, block_id) {
-                (Some(src), Some(bid)) => {
-                    let cap = src.capture_block(bid);
-                    let raw = src
-                        .read_private_block(bid)
-                        .map_err(|_| super::Error::HostResources)?
-                        .unwrap_or_default();
-                    (cap, raw)
-                }
-                (Some(_), None) => return Err(super::Error::HostResources),
-                (None, _) => (None, Vec::new()),
+        for ((gpu_address, context, len, bserial, block_id), capture) in
+            entries.into_iter().zip(captures)
+        {
+            let bytes = match (&self.inner.source, block_id) {
+                (Some(src), Some(bid)) => src
+                    .read_private_block(bid)
+                    .map_err(|_| super::Error::HostResources)?
+                    .unwrap_or_default(),
+                _ => Vec::new(),
             };
             blocks.push(PrivateBlockSnapshot {
                 gpu_address,
@@ -508,16 +552,27 @@ impl PrivateBlocks {
 
     /// Restores Private blocks at their exact Vulkan BDAs and uploads saved VRAM contents.
     pub(crate) fn import_snapshot(&self, snap: &PrivateBlocksSnapshot) -> Result<(), super::Error> {
+        // On a source that gives blocks, a block with no capture would come back at another GPU
+        // address than the one the guest's objects hold: refused before any block is taken.
+        if self.inner.source.is_some()
+            && let Some(b) = snap.blocks.iter().find(|b| b.capture.is_none())
+        {
+            log::error!(
+                "private blocks: snapshot load refused: the block at GPU address {:#x} has no \
+                 capture, so it cannot be taken again at that address",
+                b.gpu_address
+            );
+            return Err(super::Error::InvalidArgument);
+        }
         let mut restored = Vec::with_capacity(snap.blocks.len());
         for b in &snap.blocks {
             let block_id = if let Some(src) = &self.inner.source {
-                let info = if let Some(cap) = b.capture {
-                    src.take_block_replayed(cap)
-                        .map_err(|_| super::Error::HostResources)?
-                } else {
-                    src.take_block(MemoryClass::Private, b.len)
-                        .map_err(|_| super::Error::HostResources)?
+                let Some(cap) = b.capture else {
+                    return Err(super::Error::InvalidArgument);
                 };
+                let info = src
+                    .take_block_replayed(cap)
+                    .map_err(|_| super::Error::HostResources)?;
                 Some(info.id)
             } else {
                 None
@@ -542,7 +597,7 @@ impl PrivateBlocks {
         Ok(())
     }
 
-    /// Uploads snapshotted Private Block VRAM bytes after LiveLog object replay (so `new_buffer`
+    /// Uploads snapshotted Private Block VRAM bytes after the load's object replay (so `new_buffer`
     /// zeroing during replay never clobbers restored Private VRAM).
     pub(crate) fn restore_bytes(&self, snap: &PrivateBlocksSnapshot) -> Result<(), super::Error> {
         let Some(src) = &self.inner.source else {
@@ -577,6 +632,8 @@ impl PrivateBlocks {
         Ok(())
     }
 
+    /// The device's reset: every take not yet answered ends unanswered, and every block is freed
+    /// at once, its objects already dropped.
     pub(crate) fn reset(&self) {
         let (released, ended) = {
             let mut state = self.inner.state.lock();
@@ -1013,6 +1070,50 @@ mod tests {
         (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
             .find(|&(c, _)| c == code)
             .map_or(0, |(_, n)| n)
+    }
+
+    /// The test source's blocks have no capture, as the runtime's have none: a snapshot of the
+    /// ledger, and its check, while one is held is refused, and with none held is not.
+    #[test]
+    fn a_snapshot_of_a_source_block_with_no_capture_is_refused() {
+        let source = Arc::new(Source::default());
+        let blocks = ledger(Some(Arc::clone(&source)));
+        assert_eq!(blocks.snapshot_check(), Ok(()));
+        assert!(blocks.export_snapshot().unwrap().blocks.is_empty());
+        answered(&take(&blocks, 3, 0x1000)).unwrap();
+        assert_eq!(
+            blocks.snapshot_check(),
+            Err(super::super::Error::HostResources)
+        );
+        assert_eq!(
+            blocks.export_snapshot().err(),
+            Some(super::super::Error::HostResources)
+        );
+    }
+
+    /// A load of a block with no capture is refused before any block is taken from the source;
+    /// with no source, a block is addresses alone, which the load keeps.
+    #[test]
+    fn a_snapshot_load_of_a_block_with_no_capture_is_refused_before_any_block_is_taken() {
+        let source = Arc::new(Source::default());
+        let blocks = ledger(Some(Arc::clone(&source)));
+        let snap = PrivateBlocksSnapshot {
+            serial: 1,
+            blocks: vec![PrivateBlockSnapshot {
+                gpu_address: 1 << 40,
+                context: 3,
+                len: 0x10_0000,
+                serial: 1,
+                capture: None,
+                bytes: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            blocks.import_snapshot(&snap),
+            Err(super::super::Error::InvalidArgument)
+        );
+        assert!(source.out.lock().is_empty());
+        assert_eq!(ledger(None).import_snapshot(&snap), Ok(()));
     }
 
     /// With no source, a take is the host's pick in the Private range, its length rounded up to

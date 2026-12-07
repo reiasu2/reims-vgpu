@@ -142,7 +142,12 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
     per-shape form, at the memory's first use), the others as any buffer, and
     the picture is copied within the GPU into the cache's
     memory, imported once a cache (`src/nvidia/external.rs`) and let go of as the
-    cache goes.
+    cache goes. On a Windows host too, that import is what makes the caches
+    exportable (`set_exportable_caches`, at the device's make in reims-vgpu's
+    `graphics.rs`); a Windows device whose video is VA-API's, which answers
+    neither that nor dma-buf writes there, makes its caches of two planes
+    drawn, over Direct3D 11 textures, so no Windows cache off an NVIDIA GPU
+    asks for an exported surface.
   - **Into the output's pages**, where its planes lie in pages a device
     reaches in place (the surface's view of the guest's RAM, or a copy block
     of the device's region): their view is registered with CUDA once a
@@ -159,6 +164,14 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
   `video_host::STALL_HOLD` (10 s), and the process dies past it. A stall of
   the copies into the output's registered pages is held the same way before
   the session signals the failure (`video_host`'s `hold_stalled_landing`).
+  No documented call stops the copies, so the death stays
+  ([bugs.md](bugs.md), D38). A decode that ran past its deadline before its
+  map and copies were made writes NVDEC's own decode surface alone, and a
+  read back's copies write the decoder's own staging memory: that work is
+  kept as any, writes nothing the landing lent
+  (`UnfinishedPicture::writes_lent`), and holds nothing, so the picture fails
+  at once and the process lives, up to `device_wait::UNHELD_MOST` (2) such
+  works kept at once, past which one is held as before.
   For HEVC
   the guest's video driver's schedule of the picture waits for that verdict
   and fails
@@ -378,6 +391,14 @@ H.264 or HEVC access units out, in decode order.
   lookahead off (below); `frameIntervalP` the B-frames plus 1, B-frames
   never references; NVENC decides each picture's type (`enablePTD`) by its
   GOP length, and an IDR picture is forced where the caller asks for one.
+  Frames in coding order (`EncodeParams::coding_order`, each at its place,
+  its `frameIdx`) turn NVENC's decision off: the session plans each picture
+  as the VA crate's encoder does (`CodingOrder`, [vaapi.md](vaapi.md),
+  "Shape"), and sets its type, its order count (`displayPOCSyntax`, twice
+  the place for H.264) and whether it is a reference (`refPicFlag`), with
+  `frameIntervalP` 2 where the profile has B slices. H.264 Baseline is
+  coded at POC type 2, whose order counts follow the coding order
+  ([bugs.md](bugs.md), B103).
   NVENC writes its own parameter sets, before each IDR picture, and slice
   headers, and keeps its own references. The VBV holds the time asked at
   the peak rate; the VUI's colour and range are the caller's.
@@ -497,3 +518,5 @@ The module has no conformance suite of its own: the `vaapi` module's
 - NVENC runs without lookahead ([bugs.md](bugs.md), D12).
 - The smallest frames are NVDEC's and NVENC's own ([bugs.md](bugs.md),
   D14).
+- NVDEC and NVENC on Windows hosts are not measured on a lab card
+  ([bugs.md](bugs.md), T19).

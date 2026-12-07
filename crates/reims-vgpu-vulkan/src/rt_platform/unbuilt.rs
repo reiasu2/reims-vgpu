@@ -13,14 +13,17 @@
 //! A call of a built piece that rt refuses (its `Error`: a limit, a refusal of Metal's, a known
 //! gap, a failed Vulkan call) answers the same way, counted under the error's kind,
 //! `rt-refused-<kind>` ([`RtRefusal::code`]), its first line naming the call and rt's error as
-//! structure alone ([`said`]), as the `NSError` a creator answers names it. A refusal of rt's
+//! structure alone ([`said`]), as the `NSError` a creator answers names it, then the typed cause
+//! rt's text leaves out where it has one ([`told`]: an indirect command buffer's command types,
+//! the pixel format of the attachment a translator's refusal is tied to), which no `NSError`
+//! names. A refusal of rt's
 //! (`Error::Refused`) is counted by the basis rt declares for it (`Error::basis`, in
 //! metal2vulkan-runtime's `error/basis.rs`, [`RtRefusal::of_basis`]): Metal's own, documented or
 //! measured, under `rt-refused-metal`, and a rule of rt's own under `rt-refused-ours`, but for a
 //! heap texture's place that Metal's own rule refuses too, which is Metal's. The first of each of
 //! rt's kinds by its name in the boot diagnostics (`Draw-AttachmentRead`, `TextureCopy`,
 //! `RenderPass`, `Limit-TextureSamples`, `Translation-Lowering`), whichever count it goes to,
-//! writes a line of its own too: rt's error as [`said`] gives it and, but for the translator's
+//! writes a line of its own too: rt's error as [`told`] gives it and, but for the translator's
 //! refusal, as it debugs, which carries the gap's fields, and what the call asked of rt where its
 //! site names it, as structure alone: a texture's descriptor, a view's and the texture it views, a
 //! copy's kind, textures, places, buffer layout and what its two textures share, a pass's
@@ -73,7 +76,10 @@ pub enum Unbuilt {
     Buffer,
     /// A texture over a plane of an IOSurface (`newTextureWithDescriptor:iosurface:plane:`) of a
     /// format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two
-    /// planes or more), which rt makes none of yet. Each answers nil.
+    /// planes or more), which rt makes none of yet, but for the four YCbCr formats rt holds as
+    /// their planes, and `RGB10A8_2P_XR10`, over plane 0 (`super::buffer`'s `ycbcr_conversion`,
+    /// which says where those stay unbuilt too, and why the XR10 format's sRGB twin does). Each
+    /// answers nil.
     IosurfaceTexture,
     /// Shared textures and their handles (`newSharedTextureWithDescriptor:`), which rt has none
     /// of. Each answers nil.
@@ -403,12 +409,12 @@ static SAID_RT: [AtomicBool; RtRefusal::ALL.len()] =
     [const { AtomicBool::new(false) }; RtRefusal::ALL.len()];
 
 /// Counts rt's refusal `error` of the call `sel` under its kind's code, and the process's first of
-/// the kind writes its line on stderr, naming the call and the error as [`said`] gives it. The
+/// the kind writes its line on stderr, naming the call and the error as [`told`] gives it. The
 /// caller answers as Metal's call answers where it fails. Returns the kind.
 pub fn rt_refused(sel: &'static str, error: &rt::Error) -> RtRefusal {
     let kind = RtRefusal::of(error);
     super::diag::refusal(error);
-    refused_as(sel, kind, &said(error));
+    refused_as(sel, kind, &told(error));
     refusal_detail(sel, error, None);
     kind
 }
@@ -451,7 +457,7 @@ fn first_named(name: String) -> bool {
 }
 
 /// The line [`refusal_detail`] writes of rt's `error` of the call `sel`, of the kind `name`, and
-/// what the call asked of rt, `what`, where it names it: rt's error as [`said`] gives it and, but
+/// what the call asked of rt, `what`, where it names it: rt's error as [`told`] gives it and, but
 /// for the translator's refusal, whose fields can name the guest's functions and symbols, as it
 /// debugs (its variant's fields), the name, and the code of [`counted_code`]; then the functions
 /// its site names ([`named`]).
@@ -461,7 +467,7 @@ fn detail_line(
     name: &str,
     what: Option<&dyn std::fmt::Display>,
 ) -> String {
-    let (code, said, named) = (counted_code(error), said(error), named());
+    let (code, said, named) = (counted_code(error), told(error), named());
     let fields = match error {
         rt::Error::Translation { .. } => String::new(),
         _ => format!("; {error:?}"),
@@ -482,6 +488,29 @@ fn detail_line(
 /// may name an error of any kind.
 pub fn said(error: &rt::Error) -> Said<'_> {
     Said(error)
+}
+
+/// rt's `error` as a refusal's first lines name it ([`Told`]): as [`said`] gives it, then the
+/// typed cause rt's text leaves out where it has one (`super::diag::TypedCause`). An `NSError`
+/// names [`said`]'s alone.
+fn told(error: &rt::Error) -> Told<'_> {
+    Told(error)
+}
+
+/// rt's error as [`told`] gives it: [`Said`]'s text, then `, command types <bits in hex>` of an
+/// indirect command buffer's command types rt does not build
+/// (`IndirectCommandsKind::CommandTypes`), or `, attachment format <n>` of a translator's refusal
+/// that names the pixel format of the attachment it is tied to (`Unsupported::attachment_format`).
+struct Told<'a>(&'a rt::Error);
+
+impl std::fmt::Display for Told<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", said(self.0))?;
+        match super::diag::TypedCause::of(self.0) {
+            Some(cause) => write!(f, ", {cause}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// rt's error as [`said`] gives it: as it displays, but the translator's refusal, whose display
@@ -607,7 +636,7 @@ fn translator_structure(error: &metal2vulkan::error::Error) -> String {
 /// Metal places ([`metal_places`]), and its kind's code for any other.
 fn counted_code(error: &rt::Error) -> std::borrow::Cow<'static, str> {
     match *error {
-        rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format }) => {
+        rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format, .. }) => {
             format!("rt-refused-texture-format-{}", pixel_format.as_raw()).into()
         }
         rt::Error::Unsupported(rt::Gap::ImageblockLength) => IMAGEBLOCK_LENGTH.into(),
@@ -754,14 +783,20 @@ pub fn rt_refused_create(sel: &'static str, error: &rt::Error) -> RtRefusal {
 
 /// [`rt_refused`] of a call that makes or sizes a texture: a refusal of the texture for its pixel
 /// format (`Gap::TextureFormat`) is counted under its format's code ([`format_code`]), and the
-/// process's first of each format writes its line on stderr; a heap texture's place that Metal
+/// process's first of each format writes its line on stderr, naming the step that refused it (its
+/// `rt::TextureFormatCause`, which rt's text leaves out); a heap texture's place that Metal
 /// places under [`HEAP_TEXTURE_PLACE`]; any other under its kind's. Returns the kind
 /// ([`RtRefusal::Gap`] for a format).
 pub fn rt_refused_texture(sel: &'static str, error: &rt::Error) -> RtRefusal {
     if let Some(kind) = heap_texture_place(sel, error) {
         return kind;
     }
-    let rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format }) = error else {
+    let rt::Error::Unsupported(rt::Gap::TextureFormat {
+        pixel_format,
+        cause,
+        ..
+    }) = error
+    else {
         return rt_refused(sel, error);
     };
     let (code, first) = format_code(pixel_format.as_raw());
@@ -769,8 +804,8 @@ pub fn rt_refused_texture(sel: &'static str, error: &rt::Error) -> RtRefusal {
     diagnosed(sel, error);
     if first {
         say(&format!(
-            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({error}); refused ({code}), the \
-             first of its format\n"
+            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({error}, cause {cause:?}); \
+             refused ({code}), the first of its format\n"
         ));
     }
     RtRefusal::Gap
@@ -998,7 +1033,12 @@ mod tests {
         use crate::core::logging;
         use ash::vk::Result as VkResult;
 
-        let format = |pixel_format| rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format });
+        let format = |pixel_format| {
+            rt::Error::Unsupported(rt::Gap::TextureFormat {
+                pixel_format,
+                cause: rt::TextureFormatCause::FormatQuery,
+            })
+        };
         let (a, b) = (
             format(rt::PixelFormat::BGRA8Unorm),
             format(rt::PixelFormat::Depth32Float),
@@ -1035,6 +1075,7 @@ mod tests {
     fn a_texture_s_format_refusal_is_counted_by_format() {
         let gap = rt::Error::Unsupported(rt::Gap::TextureFormat {
             pixel_format: rt::PixelFormat::GBGR422,
+            cause: rt::TextureFormatCause::FormatQuery,
         });
         let code = "rt-refused-texture-format-240";
         let (before, gaps) = (counted(code), counted(RtRefusal::Gap.code()));
@@ -1258,6 +1299,7 @@ mod tests {
         );
         let format = rt::Error::Unsupported(rt::Gap::TextureFormat {
             pixel_format: rt::PixelFormat::BGRA8Unorm,
+            cause: rt::TextureFormatCause::FormatQuery,
         });
         let line = detail_line("newTextureWithDescriptor:", &format, "TextureFormat", None);
         assert!(
@@ -1461,6 +1503,7 @@ mod tests {
     fn a_refusal_of_a_code_of_its_own_writes_its_name_s_line() {
         let format = rt::Error::Unsupported(rt::Gap::TextureFormat {
             pixel_format: rt::PixelFormat::BGRA8Unorm,
+            cause: rt::TextureFormatCause::FormatQuery,
         });
         rt_refused_texture("newTextureWithDescriptor:", &format);
         assert!(!first_named("TextureFormat".to_owned()));
@@ -1565,6 +1608,77 @@ mod tests {
             answered.description,
             "metal2vulkan-runtime refused it: a draw with LineWidth is not built \
              (rt-refused-gap)"
+        );
+    }
+
+    /// A refusal's first lines, of its kind and of its name, name the typed cause rt's text
+    /// leaves out after that text: an indirect command buffer's command types rt does not build,
+    /// in hex, and the pixel format of the attachment a translator's refusal is tied to, by its
+    /// number; a refusal that names neither, nothing more. The `NSError` a creator answers names
+    /// rt's text alone.
+    #[test]
+    fn a_refusal_s_first_lines_name_its_typed_cause() {
+        use metal2vulkan::error::{
+            Attachment, Error as Translator, Feature, Location, Unsupported,
+        };
+        let mesh = rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
+            kind: rt::IndirectCommandsKind::CommandTypes {
+                types: rt::IndirectCommandType::DRAW_MESH_THREADGROUPS,
+            },
+        });
+        let refused_format = |attachment_format| {
+            let at = Location::render_pipeline().with_attachment(Attachment::Color(0));
+            let mut refused = Unsupported::not_implemented(Feature::Format).at(at);
+            refused.attachment_format = attachment_format;
+            rt::Error::Translation {
+                error: Translator::Unsupported(refused),
+                functions: Box::default(),
+            }
+        };
+        let named = refused_format(Some(rt::PixelFormat::BGRA8Unorm));
+        let unnamed = refused_format(None);
+        let icb = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
+        assert_eq!(
+            kind_line(icb, RtRefusal::of(&mesh), &told(&mesh)),
+            "reims-vgpu: newIndirectCommandBufferWithDescriptor:maxCommandCount:options:: \
+             metal2vulkan-runtime refused it (indirect command buffers of CommandTypes are not \
+             built, command types 0x80); refused (rt-refused-gap), the first of its kind\n"
+        );
+        assert_eq!(
+            detail_line(icb, &mesh, "IndirectCommandBuffers-CommandTypes", None),
+            "reims-vgpu: newIndirectCommandBufferWithDescriptor:maxCommandCount:options:: \
+             metal2vulkan-runtime refused it (indirect command buffers of CommandTypes are not \
+             built, command types 0x80; Unsupported(IndirectCommandBuffers { kind: CommandTypes \
+             { types: IndirectCommandType(128) } })); the first of \
+             IndirectCommandBuffers-CommandTypes (rt-refused-gap)\n"
+        );
+        let pipeline = "newRenderPipelineStateWithDescriptor:error:";
+        let refused = "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: \
+                       metal2vulkan-runtime refused it (the translator refused the feature \
+                       Format, needing NotImplemented, at the color attachment 0";
+        assert_eq!(
+            kind_line(pipeline, RtRefusal::of(&named), &told(&named)),
+            format!(
+                "{refused}, attachment format 80); refused (rt-refused-translation), the first \
+                 of its kind\n"
+            )
+        );
+        assert_eq!(
+            detail_line(pipeline, &named, "Translation-Format", None),
+            format!(
+                "{refused}, attachment format 80); the first of Translation-Format \
+                 (rt-refused-translation)\n"
+            )
+        );
+        assert_eq!(
+            detail_line(pipeline, &unnamed, "Translation-Format", None),
+            format!("{refused}); the first of Translation-Format (rt-refused-translation)\n")
+        );
+        let answered = rt_refused_error(pipeline, &named);
+        assert_eq!(
+            answered.description,
+            "metal2vulkan-runtime refused it: the translator refused the feature Format, needing \
+             NotImplemented, at the color attachment 0 (rt-refused-translation)"
         );
     }
 }

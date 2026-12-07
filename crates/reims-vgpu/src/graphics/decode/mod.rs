@@ -244,7 +244,6 @@ mod waits;
 mod work;
 pub(crate) mod worker;
 
-#[cfg(unix)]
 pub use video::SurfaceTarget;
 pub(crate) use video::rate_past_first_frame;
 #[cfg(any(target_os = "linux", windows))]
@@ -439,6 +438,17 @@ impl Drop for Drain {
     }
 }
 
+/// A block's release waiting for the command buffers its context's queues published
+/// before it ([`GraphicsDecoder::drain_context_after_published`]): each such queue's highest
+/// published seqno then, until its commit mark reaches it or the queue ends, and what begins the
+/// release's drain once none is left.
+pub(crate) struct HeldRelease {
+    /// The buffers still waited for, one a queue.
+    pending: Vec<tables::Pending>,
+    /// Begins the drain: taken once `pending` is empty.
+    then: Option<DrainAnswer>,
+}
+
 /// The contexts closed since the device's reset, and the resets so far. What comes to the
 /// decoder for a closed context makes it no state (a command buffer taken off its ring before
 /// the close and handed over after it, a release the kext posted behind the close), but a create
@@ -613,9 +623,6 @@ fn new_sampler<P: Platform>(
     })
 }
 
-/// A host handle for one guest object, by kind. Later increments read these to
-/// bind resources into command buffers; this slice only inserts them on a create
-/// and drops them on a destroy.
 /// Live dynamic values captured from active GPU objects during a snapshot.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LiveValues {
@@ -626,6 +633,9 @@ pub(crate) struct LiveValues {
     pub(crate) surface_caches: Vec<(u64, Vec<u8>)>,
 }
 
+/// A host handle for one guest object, by kind. Later increments read these to
+/// bind resources into command buffers; this slice only inserts them on a create
+/// and drops them on a destroy.
 enum ObjHandle<P: Platform> {
     Event(P::Event),
     Fence(P::Fence),
@@ -1080,6 +1090,10 @@ pub(crate) struct Shared<P: Platform> {
     /// each one's drain ends once every command buffer such a holder began before its unshare has
     /// finished, and gives the release's answer ([`GraphicsDecoder::block_unshared`]).
     unshared: Mutex<HashMap<u64, Arc<Drain>>>,
+    /// The blocks' releases waiting for the command buffers their contexts' queues
+    /// published before them to be committed, stood in for or failed, before their drains begin
+    /// ([`GraphicsDecoder::drain_context_after_published`]).
+    held_releases: Mutex<Vec<HeldRelease>>,
     /// The IOSurfaces' names.
     surfaces: Mutex<SurfaceNames>,
     /// The host's hardware video, which makes the video sessions; unset where it has none.
@@ -1277,6 +1291,78 @@ impl<P: Platform> super::summary::kept::Source for Shared<P> {
 }
 
 impl<P: Platform> Shared<P> {
+    /// [`GraphicsDecoder::drain_context`].
+    fn drain_context(&self, context: u32, closed: bool, answer: DrainAnswer) -> Arc<Drain> {
+        let (drain, closing) = {
+            let mut contexts = self.contexts.lock();
+            if closed {
+                let state = contexts.remove(&context);
+                let drain: Arc<Drain> = state
+                    .map(|state| std::mem::take(&mut *state.drain.lock()))
+                    .unwrap_or_default();
+                // Under the states' lock, so no state is made for it after this.
+                self.closed.close(context);
+                let mut closing = self.closing.lock();
+                closing.retain(|_, d| d.strong_count() > 0);
+                closing.insert(context, Arc::downgrade(&drain));
+                (drain, None)
+            } else {
+                let drain = match contexts.get(&context) {
+                    Some(state) => {
+                        let mut current = state.drain.lock();
+                        let next = Arc::new(Drain::default());
+                        *current.later.lock() = Some(Arc::clone(&next));
+                        std::mem::replace(&mut *current, next)
+                    }
+                    None => Arc::default(),
+                };
+                (drain, self.closing.lock().get(&context).cloned())
+            }
+        };
+        let answer = match closing {
+            // At the drain's end: where the close's drain has not ended, its end gives it.
+            Some(closing) => Box::new(move || match closing.upgrade() {
+                Some(close) => close.answers.lock().push(answer),
+                None => answer(),
+            }),
+            None => answer,
+        };
+        drain.answers.lock().push(answer);
+        drain
+    }
+
+    /// Begins the drain of each block's release whose wait for its context's published
+    /// command buffers is over ([`GraphicsDecoder::drain_context_after_published`]): each buffer
+    /// committed, stood in for or failed, or its queue ended. Called where a queue's commit mark
+    /// rises while a wait counts on it, where a queue ends, and as a wait is listed; the drains
+    /// are begun with no lock of the waits held.
+    pub(crate) fn settle_held_releases(&self) {
+        let ready: Vec<DrainAnswer> = {
+            let mut waits = self.held_releases.lock();
+            let mut ready = Vec::new();
+            waits.retain_mut(|w| {
+                w.pending.retain(|p| !p.committed() && !p.ended());
+                if !w.pending.is_empty() {
+                    return true;
+                }
+                ready.extend(w.then.take());
+                false
+            });
+            ready
+        };
+        for then in ready {
+            then();
+        }
+    }
+
+    /// The device's reset: the blocks' releases still waiting go, as the closed contexts'
+    /// and the unshared blocks' drains do, their answers owed to no one; each is given, to a
+    /// poster the reset made stale, once the release's other holders let go of it.
+    fn reset_held_releases(&self) {
+        let held = std::mem::take(&mut *self.held_releases.lock());
+        drop(held);
+    }
+
     /// The device's one listener, which the notifications of the values command buffers signal
     /// their shared events to run on, one after another (`cmdbuf.rs`, `Signals`), made at the
     /// first: Metal's runs them on its dispatch queue, the Vulkan platform's on the thread of the
@@ -1513,6 +1599,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// the host's video's waits on the CPU tell apart from the other queues
     /// ([`Self::wait_for_cache`]).
     walk_queue: Cell<u64>,
+    /// Whether the command buffer being begun or walked holds a video op, from its begin's parse;
+    /// false between messages: what its queue's prepared mark takes ([`Self::note_prepared`]).
+    walks_video: Cell<bool>,
     /// The uses of device caches counted when the command buffer being walked was begun
     /// ([`surface_cache::Begin::counted`]), from its walk's start; `u64::MAX` between messages:
     /// the host's video's waits on the CPU wait for no copy of a cache asked after it
@@ -1722,6 +1811,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             contexts: Mutex::new(HashMap::new()),
             closing: Mutex::default(),
             unshared: Mutex::default(),
+            held_releases: Mutex::default(),
             surfaces: Mutex::default(),
             video: OnceLock::new(),
             pool: OnceLock::new(),
@@ -1820,6 +1910,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             turn: RefCell::new(None),
             posted_at_doorbell: Cell::new(false),
             walk_queue: Cell::new(0),
+            walks_video: Cell::new(false),
             walk_counted: Cell::new(u64::MAX),
             scheduled_at_doorbell: Cell::new(false),
             drain: RefCell::new(None),
@@ -1885,6 +1976,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.turn.get_mut().take();
         self.posted_at_doorbell.set(false);
         self.walk_queue.set(0);
+        self.walks_video.set(false);
         self.walk_counted.set(u64::MAX);
         self.scheduled_at_doorbell.set(false);
         self.drain.get_mut().take();
@@ -1919,6 +2011,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
+    /// The message's command buffer's begin returned, however far it got: its queue's prepared
+    /// mark rises to its seqno where it holds no video op ([`commit_order::CommitMark::prepare`]).
+    fn note_prepared(&self) {
+        if let Some((marks, seqno)) = self.committed.borrow().as_ref() {
+            marks.commit.prepare(*seqno, self.walks_video.get());
+        }
+    }
+
     /// The message's command buffer was committed, stood in for or failed: its queue's commit
     /// mark rises to its seqno ([`commit_order`]). Called as the message ends, in its turn.
     fn note_committed(&self) {
@@ -1928,11 +2028,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         marks.commit.begin(seqno);
         marks.commit.raise(seqno);
         // An entry its process removed before the buffer was committed may wait for nothing more
-        // ([`tables`], "After the buffers posted before it").
-        if marks.has_parked()
-            && let Some(state) = self.context.and_then(|c| self.context_state(c))
-        {
-            state.settle();
+        // ([`tables`], "After the buffers posted before it"), nor a block's release posted
+        // after it ([`Self::drain_context_after_published`]).
+        if marks.has_parked() {
+            if let Some(state) = self.context.and_then(|c| self.context_state(c)) {
+                state.settle();
+            }
+            self.shared.settle_held_releases();
         }
     }
 
@@ -3437,6 +3539,20 @@ impl<P: Platform> GraphicsDecoder<P> {
         *self.shared.last_slow_copy.lock()
     }
 
+    /// [`Self::block_released_keeping`], with nothing kept until the block's view is let go of.
+    #[cfg(test)]
+    pub(crate) fn block_released(
+        &self,
+        device: &P::Device,
+        offset: u64,
+        flags: u32,
+        settled: impl FnOnce(),
+        done: Box<dyn FnOnce() + Send>,
+        failed: Box<dyn FnOnce(Raise) + Send>,
+    ) {
+        self.block_released_keeping(device, offset, flags, settled, done, failed, Box::new(()));
+    }
+
     /// The block at `offset` was released, its `RGFX_BLOCK_RELEASE_*` `flags`: its surface view,
     /// if any, goes once the buffers over it have, and its device cache once the pages hold what
     /// a command buffer wrote of it, whether its surface had a client left or not
@@ -3449,8 +3565,16 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// and its cache on the let-go worker, behind none of the surface worker's jobs: a burst of
     /// releases' caches, whose drops may take a while each, keeps no `SURFACE_PAGES` waiting for
     /// a thread. `settled` is told on this thread once the block's `SURFACE_PAGES` settled, for a
-    /// slow answer's split (`slow_answers`).
-    pub(crate) fn block_released(
+    /// slow answer's split (`slow_answers`). `kept` is let go of once the block's hold of its view
+    /// is: a pages block's view, kept in the cache or let go of, has its import forgotten by the
+    /// platform that knows it as a block before then, here or as the view goes
+    /// ([`surface_pages`], "Pages blocks"), so the release's answer, which the caller has `kept`
+    /// hold, comes after it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a release's parts, and what waits for its view"
+    )]
+    pub(crate) fn block_released_keeping(
         &self,
         device: &P::Device,
         offset: u64,
@@ -3458,14 +3582,17 @@ impl<P: Platform> GraphicsDecoder<P> {
         settled: impl FnOnce(),
         done: Box<dyn FnOnce() + Send>,
         failed: Box<dyn FnOnce(Raise) + Send>,
+        kept: Box<dyn Send>,
     ) {
         let asked = self.platform.clock().now_mono();
         self.settle_surface(offset);
         settled();
         let (ran, trace, done) = self.timed("BLOCK_RELEASE", offset, asked, done);
         let gone = (self.shared.surface_views.lock()).released(offset, self.platform.vm());
-        if let Some(gone) = gone {
-            self.shared.surface_worker.drop_later(offset, offset, gone);
+        match gone {
+            // The view first, then what waits for it.
+            Some(gone) => (self.shared.surface_worker).drop_later(offset, offset, (gone, kept)),
+            None => drop(kept),
         }
         // What the host's video devices made of the block's memory goes with its life.
         drop(self.shared.block_lives.lock().remove(&offset));
@@ -3641,10 +3768,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.queue_ended(queue_obj_id);
         let release = self.shared.surface_order.lock().ended(queue_obj_id);
         // What its context's table waits for of it is the views open now ([`tables`], "After the
-        // buffers posted before it").
+        // buffers posted before it"), and a block's release waits for none of its buffers
+        // ([`Self::drain_context_after_published`]).
         if let Some(state) = self.context_state(context_of(queue_obj_id)) {
             state.settle();
         }
+        self.shared.settle_held_releases();
         if let Some(release) = release
             && let Err(raise) = refusing(|| release.signal(queue, &self.shared.commit_cancel))
         {
@@ -4794,10 +4923,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         contexts.dedup();
         let dropped = contexts.iter().map(|&c| self.drop_context(device, c)).sum();
         *shared.surfaces.lock() = SurfaceNames::default();
-        // Their drains go with them, those of the contexts closed and of the unshared blocks too:
-        // the answers waiting on those are owed to no one.
+        // Their drains go with them, those of the contexts closed and of the unshared blocks too,
+        // and the blocks' releases waiting for buffers posted before them: the answers
+        // waiting on those are owed to no one.
         shared.closing.lock().clear();
         shared.unshared.lock().clear();
+        shared.reset_held_releases();
         let states = std::mem::take(&mut *shared.contexts.lock());
         if let Err(refusal) = refusals::refusing(move || drop(states)) {
             log::warn!(
@@ -6335,42 +6466,53 @@ impl<P: Platform> GraphicsDecoder<P> {
         closed: bool,
         answer: DrainAnswer,
     ) -> Arc<Drain> {
-        let (drain, closing) = {
-            let mut contexts = self.shared.contexts.lock();
-            if closed {
-                let state = contexts.remove(&context);
-                let drain: Arc<Drain> = state
-                    .map(|state| std::mem::take(&mut *state.drain.lock()))
-                    .unwrap_or_default();
-                // Under the states' lock, so no state is made for it after this.
-                self.shared.closed.close(context);
-                let mut closing = self.shared.closing.lock();
-                closing.retain(|_, d| d.strong_count() > 0);
-                closing.insert(context, Arc::downgrade(&drain));
-                (drain, None)
-            } else {
-                let drain = match contexts.get(&context) {
-                    Some(state) => {
-                        let mut current = state.drain.lock();
-                        let next = Arc::new(Drain::default());
-                        *current.later.lock() = Some(Arc::clone(&next));
-                        std::mem::replace(&mut *current, next)
-                    }
-                    None => Arc::default(),
-                };
-                (drain, self.shared.closing.lock().get(&context).cloned())
+        self.shared.drain_context(context, closed, answer)
+    }
+
+    /// A block's release's drain of `context`'s command buffers (`BLOCK_RELEASE`): as
+    /// [`Self::drain_context`]'s, begun only once every command buffer the context's queues'
+    /// rings published before now, taken or not, has been committed, stood in for or failed, or
+    /// its queue ended (its destroy, or its context's close), as an entry removed from the
+    /// context's table waits for them ([`tables`], "After the buffers posted before it"). A
+    /// buffer posted before the release and not yet begun may still write the block's pages
+    /// through an object its process destroyed before the release, which the table keeps for it
+    /// and the release's refusal does not see: a buffer over a pages block, by its GPU address, or
+    /// a texture over a surface's shape in place over its pages, by its resource index
+    /// (`surface_pages`, "The cache"); the kext unwires the pages at the answer. The wait
+    /// blocks no thread: the drain is begun by whichever thread ends the wait, the commit of the
+    /// last such buffer or its queue's end ([`Shared::settle_held_releases`]), or here where none
+    /// is left; the device's reset drops the wait ([`Shared::reset_held_releases`]). The returned
+    /// drain is the release's: its holders hold the answer, which goes once they let go of it and
+    /// the drain begun after the wait has ended.
+    pub(crate) fn drain_context_after_published(
+        &self,
+        context: u32,
+        answer: DrainAnswer,
+    ) -> Arc<Drain> {
+        let pending = self.uncommitted(context);
+        if pending.is_empty() {
+            return self.drain_context(context, false, answer);
+        }
+        let gate = Arc::new(Drain {
+            answers: Mutex::new(vec![answer]),
+            later: Mutex::new(None),
+        });
+        let hold = Arc::clone(&gate);
+        let shared = Arc::downgrade(&self.shared);
+        let then: DrainAnswer = Box::new(move || match shared.upgrade() {
+            Some(shared) => {
+                drop(shared.drain_context(context, false, Box::new(move || drop(hold))))
             }
-        };
-        let answer = match closing {
-            // At the drain's end: where the close's drain has not ended, its end gives it.
-            Some(closing) => Box::new(move || match closing.upgrade() {
-                Some(close) => close.answers.lock().push(answer),
-                None => answer(),
-            }),
-            None => answer,
-        };
-        drain.answers.lock().push(answer);
-        drain
+            None => drop(hold),
+        });
+        self.shared.held_releases.lock().push(HeldRelease {
+            pending,
+            then: Some(then),
+        });
+        // A commit that raised its mark before the wait was listed found none to end: looked at
+        // again now that it is.
+        self.shared.settle_held_releases();
+        gate
     }
 
     /// `BLOCK_UNSHARE` by `context` of the shared block at `block`, which other contexts still
@@ -13777,12 +13919,8 @@ lacks {part}"
     /// Metal's answer to [`ycbcr_through_the_decoder`]'s probe of the same bytes over a real
     /// 'x420' surface of BT.2020, recorded on an Apple M3 Max under macOS 27.0.1: each sample's
     /// red, green and blue, as their bits, in the grid's rows; every alpha is 1. What the 505
-    /// texture's test compares with once rt makes the texture
-    /// ([`on_vulkan_rt_refuses_the_505_texture_over_the_bundle_s_copy`]).
-    #[expect(
-        dead_code,
-        reason = "rt makes no 505 texture yet, which its test asserts"
-    )]
+    /// texture's samples on the Vulkan platform are compared with
+    /// ([`on_vulkan_rt_s_505_texture_samples_metal_s_within_its_recorded_bound`]).
     const METAL_505: [[u32; 3]; 40] = [
         [0x3f800000, 0x3f16c000, 0x00000000],
         [0x3e1b8000, 0x3f0d0000, 0x3e398000],
@@ -15392,19 +15530,65 @@ lacks {part}"
         sampler_create_cost::<reims_vgpu_vulkan::RtPlatform>();
     }
 
+    /// The bound of rt's `PlaneSampleConversion` note that metal2vulkan recorded for a linear
+    /// sample of a `YCBCR10_420_2P` texture over a video-range 'x420' surface of BT.2020: the
+    /// largest difference from Metal's sample over 12 x 6 texels of 10-bit noise codes under edge,
+    /// border and repeat addressing (its docs/API.md at ce1d6ab05b).
+    const BOUND_505_VIDEO_BT2020: f32 = 0.3320;
+
     /// On the rt platform, the 505 texture WindowServer composites the wallpaper's video frames
     /// through, over the bundle's copy of its 'x420' surface of BT.2020 with the surface's facts,
-    /// is refused, counted under rt's code (`rt-unbuilt-iosurface-texture`): rt makes no texture of
-    /// a format that reads beside its plane. (Metal's samples over the real surface are
-    /// [`METAL_505`].)
+    /// is rt's texture over both planes: never counted as unbuilt, its make noted under rt's
+    /// `PlaneSampleConversion` note (`metal2vulkan-degrade-plane-sample-conversion`). Its linear,
+    /// clamp-to-edge samples of noise codes ([`ycbcr_bytes`], [`ycbcr_probe`]) each lie within
+    /// that note's recorded bound for the surface's range and matrix
+    /// ([`BOUND_505_VIDEO_BT2020`]) of Metal's ([`METAL_505`]), their alpha 1; the largest
+    /// difference of each channel is printed. On a device whose limits hold no second-plane array
+    /// rt refuses the make, counted as its gap, and the test says so.
     #[test]
-    fn on_vulkan_rt_refuses_the_505_texture_over_the_bundle_s_copy() {
-        let refused = crate::platform::counted("rt-unbuilt-iosurface-texture");
+    fn on_vulkan_rt_s_505_texture_samples_metal_s_within_its_recorded_bound() {
+        let codes = [
+            "rt-unbuilt-iosurface-texture",
+            "rt-refused-gap",
+            "metal2vulkan-degrade-plane-sample-conversion",
+        ];
+        let before = codes.map(crate::platform::counted);
         let ours = ycbcr_through_the_decoder::<reims_vgpu_vulkan::RtPlatform>();
-        assert_eq!(ours, None, "the 505 texture is refused");
+        let after = codes.map(crate::platform::counted);
+        let Some(ours) = ours else {
+            assert_eq!(
+                (after[0] - before[0], after[1] - before[1]),
+                (0, 1),
+                "the 505 texture: refused as rt's gap, never unbuilt"
+            );
+            eprintln!("SKIPPED 505: the device holds no second-plane array; refused, counted");
+            return;
+        };
         assert_eq!(
-            crate::platform::counted("rt-unbuilt-iosurface-texture") - refused,
-            1
+            after[0] - before[0],
+            0,
+            "the 505 texture: made, never unbuilt"
+        );
+        assert!(after[2] > before[2], "the 505 texture: its make noted");
+        assert_eq!(ours.len(), METAL_505.len(), "a sample for each of Metal's");
+        let mut largest = [0f32; 3];
+        for (i, (got, metal)) in ours.iter().zip(&METAL_505).enumerate() {
+            assert!(got[3] == 1.0, "sample {i}: alpha {}", got[3]);
+            let channels = got.iter().zip(metal).zip(&mut largest);
+            for (c, ((&sampled, &recorded), largest)) in channels.enumerate() {
+                let recorded = f32::from_bits(recorded);
+                let apart = (sampled - recorded).abs();
+                *largest = largest.max(apart);
+                assert!(
+                    apart <= BOUND_505_VIDEO_BT2020,
+                    "sample {i}, channel {c}: {sampled} where Metal's is {recorded}, {apart} apart"
+                );
+            }
+        }
+        let [r, g, b] = largest;
+        println!(
+            "505 over an 'x420' surface of BT.2020: the largest difference from Metal's sample, \
+             red {r:.4}, green {g:.4}, blue {b:.4} (bound {BOUND_505_VIDEO_BT2020})"
         );
     }
 

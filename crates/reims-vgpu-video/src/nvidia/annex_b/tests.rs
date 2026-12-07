@@ -147,6 +147,7 @@ fn access_units_decode_in_place_and_land_by_the_gpu_as_they_read_back() {
             width,
             height,
             b_frames: 0,
+            coding_order: false,
             ..params(profile)
         };
         let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
@@ -240,6 +241,7 @@ fn a_plane_past_its_registration_is_never_copied() {
         width,
         height,
         b_frames: 0,
+        coding_order: false,
         ..params(EncodeProfile::H264High)
     };
     let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
@@ -319,6 +321,7 @@ fn a_stream_started_at_a_p_picture_answers_picture_errors_until_its_idr_picture(
             width: 1920,
             height: 1080,
             b_frames: 0,
+            coding_order: false,
             ..params(profile)
         };
         let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
@@ -349,6 +352,10 @@ fn a_stream_started_at_a_p_picture_answers_picture_errors_until_its_idr_picture(
                     .err()
                     .expect("a P picture with no reference is refused");
                 assert!(error.is_picture_error(), "{codec:?} picture {n}: {error}");
+                assert!(
+                    matches!(error, Error::MissingReference(_)),
+                    "{codec:?} picture {n}: a missing reference: {error}"
+                );
                 continue;
             }
             let picture = decoded.expect("a decode").expect("a picture");
@@ -378,6 +385,7 @@ fn a_failed_picture_is_copied_and_decoded_on_from_or_refused() {
             width: 1920,
             height: 1080,
             b_frames: 0,
+            coding_order: false,
             ..params(profile)
         };
         let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
@@ -464,6 +472,7 @@ fn the_pictures_after_one_that_does_not_decode_come_out() {
         width: 1920,
         height: 1080,
         b_frames: 0,
+        coding_order: false,
         ..params(EncodeProfile::H264High)
     };
     let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
@@ -587,6 +596,7 @@ fn a_smaller_stream_on_a_kept_larger_decoder_decodes_as_on_its_own() {
             width,
             height,
             b_frames: 0,
+            coding_order: false,
             ..params(profile)
         };
         let small = encoded(&gpu, &sized(400, 258), 8);
@@ -778,6 +788,7 @@ fn a_kept_decoder_short_of_surfaces_is_given_more_and_decodes_as_one_made() {
             width: 400,
             height: 258,
             b_frames: 0,
+            coding_order: false,
             ..params(profile)
         };
         let (sets, units) = encoded(&gpu, &params, 16);

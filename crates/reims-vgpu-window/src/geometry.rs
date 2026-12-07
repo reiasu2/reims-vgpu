@@ -7,8 +7,9 @@
 //!
 //! The image is the guest mode aspect-fit into the view, less its insets (a screen's camera
 //! housing), centred between black bars; a guest mode of the view's ratio to within its steps (a
-//! smaller mode the reims-graphics display offers, `reims-vgpu-graphics`' `display::offered_modes`)
-//! fills it. It is fitted in the drawable's pixels, so its edges fall on whole pixels, and
+//! smaller mode the reims-graphics display offers, or its larger one, `reims-vgpu-graphics`'
+//! `display::offered_modes`) fills it. It is fitted in the drawable's pixels, so its edges fall on
+//! whole pixels, and
 //! [`Layout::image`] is that pixel rectangle again in points. The pointer is mapped through the
 //! same rectangle, so the guest pixel under the host's pointer is the one drawn there, and the
 //! guest's cursor is drawn at the image's scale ([`cursor_points_per_pixel`]).
@@ -18,7 +19,7 @@
 //! surface over the guest's RAM is drawn in place only where each of its rows starts and ends on
 //! a line of the GPU's memory: on Intel's Vulkan driver (ANV) a render pass writes back whole
 //! 64-byte lines, so the bytes past a row's last pixel on its last line would be written too.
-//! 16 pixels are 64 bytes. Measured by metal2vulkan's lane on homelab-ms01's Iris Xe
+//! 16 pixels are 64 bytes. Measured by metal2vulkan's lane on an Iris Xe
 //! (2026-11-07): the guest's 3662-pixel desktop surface, 14648 bytes a row (ending 56 bytes
 //! into a line), stayed a copy of the guest's pages, 2.54 ms of the GPU's time a plain frame and
 //! 3.94 ms a frame that reads its own pixels. Padding a row's bytes alone does not help: the
@@ -655,6 +656,61 @@ mod tests {
                 height: 1080
             }
         );
+    }
+
+    /// A mode larger than the window, of its ratio as the reims-graphics display offers it (the
+    /// backing of a HiDPI mode: 4/3 of the window's width, a multiple of 16, and the ratio's
+    /// height rounded down to even, 5120 × 2880 for 3840 × 2160), fills the window that keeps its
+    /// size, on a window whose pixels are a mode's and on a borderless one a pixel past it; the
+    /// pointer maps through it to the guest pixel drawn under it, and the guest's cursor is drawn
+    /// at its scale, less than a drawable pixel a guest pixel
+    #[test]
+    fn a_larger_mode_of_the_window_s_ratio_fills_it() {
+        let whole = |width, height| PixelRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        for (window, larger) in [
+            ((3840, 2160), (5120, 2880)),
+            ((3840, 2400), (5120, 3200)),
+            ((1920, 1080), (2560, 1440)),
+            ((1712, 1148), (2272, 1522)),
+            ((3456, 2234), (4608, 2978)),
+            ((1080, 1920), (1440, 2560)),
+        ] {
+            for scale in [1.0, 2.0] {
+                let bounds = (window.0 as f64 / scale, window.1 as f64 / scale);
+                let l = layout(bounds, scale, NO_INSETS, Some(larger));
+                assert_eq!(
+                    l.pixels,
+                    whole(window.0, window.1),
+                    "{larger:?} in {window:?}"
+                );
+                let far = (bounds.0 - 0.1, bounds.1 - 0.1);
+                let at = pointer_to_guest(far, l.image, larger);
+                assert_eq!(at, (larger.0 - 1, larger.1 - 1), "{larger:?} in {window:?}");
+                let mid = (bounds.0 / 2.0, bounds.1 / 2.0);
+                assert_eq!(
+                    pointer_to_guest(mid, l.image, larger),
+                    (larger.0 / 2, larger.1 / 2),
+                    "{larger:?} in {window:?}"
+                );
+                let per_pixel = cursor_points_per_pixel(l.image, larger);
+                let want = window.0 as f64 / scale / f64::from(larger.0);
+                assert!((per_pixel - want).abs() < 1e-9, "{larger:?} in {window:?}");
+                assert!(per_pixel * scale < 1.0, "{larger:?} in {window:?}");
+            }
+        }
+        // Borderless at 2.1 on a 3840 × 2160 screen, 3841 × 2161 pixels: filled.
+        let l = layout(
+            (1829.0, 1029.0),
+            3841.0 / 1829.0,
+            NO_INSETS,
+            Some((5120, 2880)),
+        );
+        assert_eq!(l.pixels, whole(3841, 2161));
     }
 
     /// With no guest mode yet, the image is the whole area inside the insets

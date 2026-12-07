@@ -11,7 +11,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::device::{CursorShape, Shared};
 use crate::display::cursor_color::CursorColor;
-use crate::display::{CursorImage, Scanout, offered_modes, straight_rgba};
+use crate::display::{CursorImage, Scanout, straight_rgba};
 use crate::ring::{Message, set_size, sized};
 use crate::wire::*;
 
@@ -72,6 +72,10 @@ pub(crate) fn answer(shared: &Shared, message: &Message) -> Option<Vec<u8>> {
         RGFX_CMD_SET_DISPLAY_POWER => read(message)
             .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
                 set_display_power(shared, &command)
+            }),
+        RGFX_CMD_SET_DISPLAY_RATE => read(message)
+            .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
+                set_display_rate(shared, &command)
             }),
         // A command buffer rides a command queue's own ring, never the control ring.
         _ => RGFX_STATUS_UNKNOWN_COMMAND,
@@ -391,12 +395,14 @@ pub(crate) fn complete(seqno: u64, status: u32) -> Vec<u8> {
 }
 
 /// `GET_DISPLAYS`' answer: each display the guest sees (`Shared::displays_seen`: display 0
-/// alone where it did not take [`RGFX_FEATURE_MULTI_DISPLAY`]), in order of id, connected, with
-/// the modes it offers ([`offered_modes`]): first the mode `Shared::offered_mode` gives, which it
-/// prefers, then its smaller modes; and, where the guest took [`RGFX_FEATURE_DISPLAY_SCALE`], its
-/// screen's scale between the display's record and its modes. The record's count is the modes
-/// that follow it. The guest is told each display's first mode from now on (`device`'s
-/// refresh), which the smaller modes follow.
+/// alone where it did not take [`RGFX_FEATURE_MULTI_DISPLAY`], or on a device whose displays
+/// have a connected state [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), in order of id, connected or
+/// not (`Shared::is_connected`; a display unplugged keeps the modes it offers), with
+/// the modes it offers (`Shared::offered_modes`): first its screen's mode, which it prefers, then
+/// its smaller modes, then each again at the screen's other rates; and, where the guest took
+/// [`RGFX_FEATURE_DISPLAY_SCALE`], its screen's scale between the display's record and its modes.
+/// The record's count is the modes that follow it. The guest is told each change of those modes
+/// from now on (`device`'s refresh).
 fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
     let seen = shared.displays_seen();
     let mut bytes = RgfxMsgHeader {
@@ -408,9 +414,9 @@ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
     .to_vec();
     bytes.extend_from_slice(&seen.to_le_bytes());
     for (id, display) in (0..seen).zip(shared.displays.iter()) {
-        let modes = offered_modes(display.screen.mode(), shared.display_count());
+        let modes = shared.offered_modes(display);
         let first = modes[0];
-        display.state.lock().told = Some(first);
+        display.state.lock().told = Some(modes.clone());
         let mut records = Vec::new();
         let mut mode_count = 0;
         for mode in &modes {
@@ -424,7 +430,7 @@ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
         }
         let entry = RgfxDisplayEntry {
             id,
-            connected: 1,
+            connected: u32::from(shared.is_connected(id)),
             preferred_mode: 0,
             mode_count,
         };
@@ -632,7 +638,7 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
                     command.transaction_id,
                     command.display
                 );
-                let answer = shared.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE);
+                let answer = shared.present_answer(command.display, seqno, epoch);
                 shared.host.present_keep(command.display, answer);
                 return None;
             }
@@ -713,7 +719,7 @@ fn present_surface(
         command.display,
         command.iosurface_id,
         generation,
-        shared.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE),
+        shared.present_answer(command.display, seqno, epoch),
     );
 }
 
@@ -723,6 +729,16 @@ fn set_vblank(shared: &Shared, command: &RgfxSetVblank) -> u32 {
         return RGFX_STATUS_NO_DISPLAY;
     };
     display.state.lock().vblank = command.enabled != 0;
+    RGFX_STATUS_OK
+}
+
+/// `SET_DISPLAY_RATE`: the display's refreshes run at the rate of the mode the guest set while
+/// the display offers a mode at it (`Shared::refresh_period_ns`), from its next refresh.
+fn set_display_rate(shared: &Shared, command: &RgfxSetDisplayRate) -> u32 {
+    let Some(display) = shared.seen_display(command.display) else {
+        return RGFX_STATUS_NO_DISPLAY;
+    };
+    display.state.lock().rate_mhz = Some(command.refresh_mhz);
     RGFX_STATUS_OK
 }
 

@@ -1,0 +1,58 @@
+# The live installer system's packages, which mkarchiso installs from the repositories
+# pacman.conf names. Comments and empty lines are skipped.
+
+# The system, its kernel and firmware, and archiso's boot.
+base
+linux-cachyos
+linux-firmware
+intel-ucode
+amd-ucode
+mkinitcpio
+mkinitcpio-archiso
+syslinux
+# The boot splash: reimsos-settings' theme, which os/build-iso.sh copies into the live system
+# (/etc/plymouth/plymouthd.conf names it, and the initramfs carries it).
+plymouth
+sudo
+less
+
+# CachyOS's and Arch Linux's keys and mirrors, which the installer's pacstrap reads.
+archlinux-keyring
+cachyos-keyring
+cachyos-mirrorlist
+cachyos-v3-mirrorlist
+cachyos-v4-mirrorlist
+cachyos-rate-mirrors
+
+# The installer: CachyOS's Calamares as it is packaged, and the tools its modules run on the
+# live system.
+cachyos-calamares
+cachyos-installer-libs
+arch-install-scripts
+btrfs-progs
+dosfstools
+e2fsprogs
+exfatprogs
+f2fs-tools
+xfsprogs
+cryptsetup
+lvm2
+mdadm
+gptfdisk
+parted
+efibootmgr
+os-prober
+
+# The network, for the installer's online install.
+networkmanager
+
+# The session: sway, the one Reims OS ships, and swaybg, which draws its background; a terminal;
+# Qt's Wayland platform, which the installer's window needs; Mesa; fonts.
+sway
+swaybg
+foot
+qt6-wayland
+mesa
+noto-fonts
+ttf-dejavu
+

@@ -1585,7 +1585,13 @@ impl App {
             let mut vm = vm;
             let mut said = Vec::new();
             let warned = runtime::prepare(&mut vm, &mut |s| said.push(s.to_string()));
-            let started = runtime::start(&vm, host, false, p)?;
+            // A start that fails still tells what was done to the VM first, as the move of its
+            // disk to NVMe, which stays.
+            let started = match runtime::start(&vm, host, false, p) {
+                Ok(started) => started,
+                Err(e) if said.is_empty() => return Err(e),
+                Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
+            };
             let mut s = started_line(vm.name(), started.pid, &started.window);
             for n in said.iter().chain(&warned).chain(&started.note) {
                 s.push_str("; ");
@@ -1733,6 +1739,11 @@ impl App {
     }
 
     fn ask_update(&mut self) {
+        // A system's package: its updates replace reims-ctl (update::refuse_packaged).
+        if let Err(e) = update::refuse_packaged(install::packaged_here()) {
+            self.say(&format!("{e:#}"), Level::Info);
+            return;
+        }
         let i = match install::Install::load() {
             Ok(Some(i)) => i,
             Ok(None) => {
@@ -2332,7 +2343,7 @@ impl App {
         fields.extend([
             Field::choice("source", "macOS from", opts(&[("download", "Download it from Apple"), ("installer", "An installer image of my own"), ("disk", "A disk that has macOS already")]), "download", "reims-ctl downloads the installer, makes the VM's OpenCore image and a new disk, and the VM boots into the installer."),
             Field::choice("macos", "macOS version", options, &first, &version_help).show_if("source", &["download"]),
-            Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network (macOS 11 and later). Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
+            Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network. Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
             Field::text("release", "Release", "", "Optional: an exact release of that macOS, such as 26.6.2; empty for the newest. reims-util offline-installer list lists them.").placeholder("the newest").show_if("installer_kind", &["offline"]),
             Field::path("installer", "Installer image", "", "An installer to boot (Tab completes): a raw image, such as a recovery image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory. Once macOS is installed, eject it in the edit form (e), with the VM running or not: it goes at the VM's next start.").show_if("source", &["installer"]),
             Field::text("disk_size", "Disk size", "128G", "The new disk's size; it takes only what the guest writes.").show_if("source", &["download", "installer"]),
@@ -2352,6 +2363,8 @@ impl App {
         }
         fields.extend([
             Field::text("resolution", "Resolution", "1920x1080", RESOLUTION_HELP)
+                .show_if("graphics", LIBRARY),
+            Field::text("refresh_rate", "Refresh rate", "auto", REFRESH_RATE_HELP)
                 .show_if("graphics", LIBRARY),
             Field::toggle(
                 "logs",
@@ -2398,7 +2411,8 @@ impl App {
             self.overlay = Some(Overlay::Form(FormKind::Edit(c.name.clone()), form));
             return;
         }
-        // The displays', the resolution's, borderless's and the GPU's fields are reims-vgpu's.
+        // The displays', the resolution's, borderless's, the refresh rate's and the GPU's fields
+        // are reims-vgpu's.
         fields.push(graphics_field(c.graphics()));
         fields.extend([
             displays_field(c.display.count).show_if("graphics", LIBRARY),
@@ -2414,6 +2428,13 @@ impl App {
                 "Borderless",
                 c.display.borderless,
                 "Windows without borders that fill their screens, one for each display.",
+            )
+            .show_if("graphics", LIBRARY),
+            Field::text(
+                "refresh_rate",
+                "Refresh rate",
+                &refresh_rate_named(c.display.refresh_rate),
+                REFRESH_RATE_HELP,
             )
             .show_if("graphics", LIBRARY),
         ]);
@@ -2475,12 +2496,14 @@ impl App {
                 "disk_controller",
                 "Disk controller",
                 options.to_vec(),
-                q.disk_controller.id(),
+                q.controller_at_start().id(),
                 "SATA, NVMe or virtio. macOS's installers and macOS find the disk on SATA or \
                  NVMe. On virtio an installed macOS 26 starts; other releases and the installers \
                  have not been tried there. Once macOS is installed, eject the installer before \
                  a move, or OpenCore may start it instead. Both can change while the VM runs, \
-                 and take effect at its next start.",
+                 and take effect at its next start. A VM made before NVMe was the default moves \
+                 to NVMe by itself at its first start with no installer attached; pick SATA to \
+                 keep it there.",
             ));
             fields.push(
                 Field::path(
@@ -2726,6 +2749,9 @@ impl App {
         if f.is_shown("resolution") {
             s.display.resolution = f.text("resolution");
         }
+        if f.is_shown("refresh_rate") {
+            s.display.refresh_rate = crate::vm::parse_refresh_rate(&f.text("refresh_rate"))?;
+        }
         s.display.check()?;
         // The arm64 form has neither: its VM takes the defaults.
         if f.is_shown("logs") {
@@ -2775,12 +2801,6 @@ impl App {
                 version: slug,
                 offline,
             });
-        }
-        if !version.has_offline() {
-            bail!(
-                "{} has no offline installer (macOS 11 and later do): choose Online",
-                version.name
-            );
         }
         let release = f.text("release");
         if release.is_empty() {
@@ -2863,8 +2883,13 @@ impl App {
                 choice,
             }) => {
                 let rows = self.usb_rows(vm, devices);
-                let running = self.rows.iter().any(|r| &r.name == vm && r.pid.is_some());
-                draw_usb(f, area, vm, running, &rows, devices, *choice);
+                let row = self.rows.iter().find(|r| &r.name == vm);
+                let running = row.is_some_and(|r| r.pid.is_some());
+                let profile = row
+                    .and_then(|r| r.vm.as_ref().ok())
+                    .map_or(Profile::Q35X86_64, |v| v.config.profile);
+                let max = usb::devices_max(profile);
+                draw_usb(f, area, vm, max, running, &rows, devices, *choice);
             }
             Some(Overlay::Disks {
                 vm,
@@ -3231,6 +3256,17 @@ const RESOLUTION_HELP: &str = "The size each window opens at, WIDTHxHEIGHT in th
      is at least 3840 pixels wide. On a headless start (reims-ctl start NAME --headless) it is \
      each display's mode.";
 
+const REFRESH_RATE_HELP: &str = "The one refresh rate, in Hz, such as 60 or 59.94, that each \
+     display offers the guest every size at, titled or borderless; auto, the rate of the screen a \
+     titled window opens on, and the rates of the screen a borderless window fills. A rate above \
+     the screen's is lowered to the screen's, which the VM's logs/qemu.log says. On a headless \
+     start (reims-ctl start NAME --headless) it is 60 Hz.";
+
+/// A VM's refresh rate as its edit form shows it: its hertz, or auto where it has none.
+fn refresh_rate_named(rate: Option<f64>) -> String {
+    rate.map_or_else(|| "auto".into(), |hz| hz.to_string())
+}
+
 /// The choice of a VM's displays on reims-vgpu, at `current`.
 fn displays_field(current: u32) -> Field {
     let options = (1..=crate::vm::DISPLAYS_MAX)
@@ -3353,13 +3389,19 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
     if f.is_shown("graphics") {
         c.graphics = Some(Graphics::parse(&f.choice("graphics"))?);
     }
+    // The form shows the controller the next start puts the disk on, and only a choice changed
+    // from it is saved: a VM whose settings name none keeps naming none, and moves to NVMe at a
+    // start as it would without the edit (Q35::moves_to_nvme), while SATA picked is saved.
     if f.is_shown("disk_controller")
         && let Some(q) = &mut c.q35
     {
-        q.disk_controller = DiskController::parse(&f.choice("disk_controller"))?;
+        let picked = DiskController::parse(&f.choice("disk_controller"))?;
+        if picked != q.controller_at_start() {
+            q.disk_controller = Some(picked);
+        }
     }
     // Hidden on VMware SVGA, which has one display, the displays, the resolution, the windows'
-    // first size, and borderless stay as they were.
+    // first size, borderless and the refresh rate stay as they were.
     if f.is_shown("displays") {
         c.display.count = f.choice("displays").parse().context("displays: a number")?;
     }
@@ -3369,6 +3411,9 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
     }
     if f.is_shown("borderless") {
         c.display.borderless = f.toggle("borderless");
+    }
+    if f.is_shown("refresh_rate") {
+        c.display.refresh_rate = crate::vm::parse_refresh_rate(&f.text("refresh_rate"))?;
     }
     if f.is_shown("gpu") {
         let id = f.choice("gpu");
@@ -3577,15 +3622,15 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               says so): free space on that disk first; its guest carries on from where it
               stopped
   K           kill it: power it off at once
-  e           edit its settings: CPUs, memory, displays, resolution, borderless, GPU,
-              audio, network, logs, extra QEMU arguments (they apply at its next start), its
-              disk controller (SATA, NVMe or virtio), its installer image, its boot selection
-              (OpenCore's picker, which makes it a new OpenCore image) and
+  e           edit its settings: CPUs, memory, displays, resolution, borderless, refresh
+              rate, GPU, audio, network, logs, extra QEMU arguments (they apply at its next
+              start), its disk controller (SATA, NVMe or virtio), its installer image, its
+              boot selection (OpenCore's picker, which makes it a new OpenCore image) and
               graphics: reims-vgpu, its own GPU device, on one to four displays, each in a
               window whose size the guest follows, with the macOS drivers reims-ctl puts in
               its OpenCore image (made again on a change); or QEMU's VMware SVGA, one display
               with no GPU acceleration, in QEMU's own window. Displays, resolution,
-              borderless and GPU are reims-vgpu's
+              borderless, refresh rate and GPU are reims-vgpu's
   p           give it this host's USB devices: Space gives the selected one to
               the guest or takes it back, at once while the VM runs; a device you gave it
               joins the guest when it is plugged in. More in reims-ctl usb --help
@@ -3736,12 +3781,14 @@ fn draw_confirm(
 }
 
 /// Draws the USB devices' view of the VM `vm`: each of `rows` with a box checked where the VM
-/// has the device, its name, IDs and notes, `choice` highlighted, and what lets QEMU open the
-/// devices this user can't.
+/// has the device, its name, IDs and notes, `choice` highlighted, what lets QEMU open the
+/// devices this user can't, and the most devices its machine takes, `max`.
+#[allow(clippy::too_many_arguments)]
 fn draw_usb(
     f: &mut Frame,
     area: Rect,
     vm: &str,
+    max: usize,
     running: bool,
     rows: &[usb::Row],
     devices: &[usb::HostDevice],
@@ -3812,8 +3859,7 @@ fn draw_usb(
     }
     lines.push(
         Line::from(format!(
-            "Space give or take back · r rescan · Esc close · up to {} devices a VM",
-            crate::vm::USB_DEVICES_MAX
+            "Space give or take back · r rescan · Esc close · up to {max} devices for {vm}"
         ))
         .dim(),
     );
@@ -4547,6 +4593,39 @@ mod tests {
         assert_eq!((app.quit, app.restart), (true, Some(exe)));
     }
 
+    /// The create form's macOS versions are those reims-ctl downloads, macOS 11 and later, of
+    /// reims-util's list, newest first and chosen: one below 11 is not offered.
+    #[test]
+    fn the_create_form_offers_macos_11_and_later() {
+        let env = crate::testenv::Env::new("tui-versions");
+        let list = r#"{"event":"done","result":[{"name":"macOS Tahoe 26","slug":"tahoe"},{"name":"macOS Big Sur 11","slug":"big-sur"},{"name":"macOS Catalina 10.15","slug":"catalina"},{"name":"macOS High Sierra 10.13","slug":"high-sierra"}]}"#;
+        let util = crate::testenv::program(
+            &env.root.join("reims-util"),
+            &format!("#!/bin/sh\necho '{list}'\n"),
+        );
+        env.set("REIMS_CTL_UTIL", &util);
+        let mut app = App::with(Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        });
+        // x86-64, the first of the host's two
+        press(&mut app, [KeyCode::Char('n'), KeyCode::Enter]);
+        let f = form(&app);
+        let field = f.fields.iter().find(|f| f.key == "macos").unwrap();
+        let form::Value::Choice { options, .. } = &field.value else {
+            panic!("the macOS version is no choice");
+        };
+        let offered: Vec<_> = options
+            .iter()
+            .map(|(slug, name)| (slug.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            offered,
+            [("tahoe", "macOS Tahoe 26"), ("big-sur", "macOS Big Sur 11")]
+        );
+        assert_eq!(f.choice("macos"), "tahoe");
+    }
+
     #[test]
     fn a_create_that_fails_keeps_its_form_open_with_the_error() {
         // The create and the list it reads again use these VMs, not the user's.
@@ -5039,42 +5118,97 @@ mod tests {
         assert!(draw_lacks(&mut terminal, &mut app).0);
     }
 
-    /// A VM's edit form offers its disk's controller as its settings have it, and saves the one
-    /// picked.
+    /// A VM's edit form offers its disk's controller as its next start has it, and saves the one
+    /// picked where it differs: a VM whose settings name none, made before NVMe was the default,
+    /// shows NVMe, which the start moves it to, with no installer attached, and SATA with one,
+    /// and keeps naming none unless another is picked; SATA picked is saved.
     #[test]
     fn the_edit_form_picks_a_vms_disk_controller() {
         let mut nvme = vm_row("n");
         let q = nvme.vm.as_mut().unwrap().config.q35.as_mut().unwrap();
-        q.disk_controller = DiskController::Nvme;
-        let mut app = test_app(vec![vm_row("t"), nvme]);
+        q.disk_controller = Some(DiskController::Nvme);
+        let mut installer = vm_row("i");
+        let q = installer.vm.as_mut().unwrap().config.q35.as_mut().unwrap();
+        q.installer = Some("/isos/BaseSystem.img".into());
+        let mut app = test_app(vec![vm_row("t"), nvme, installer]);
         app.table.select(Some(1));
         app.open_edit();
         assert_eq!(form(&app).choice("disk_controller"), "nvme");
+        // With its installer attached, it shows SATA, and an edit keeps it naming none.
+        app.overlay = None;
+        app.table.select(Some(2));
+        app.open_edit();
+        assert_eq!(form(&app).choice("disk_controller"), "ahci");
+        let mut vm = app.selected_vm().unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.q35.unwrap().disk_controller, None);
+        // With none, it shows NVMe, and an edit keeps it naming none.
         app.overlay = None;
         app.table.select(Some(0));
         app.open_edit();
-        assert_eq!(form(&app).choice("disk_controller"), "ahci");
+        assert_eq!(form(&app).choice("disk_controller"), "nvme");
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.q35.unwrap().disk_controller, None);
         for _ in 0..form(&app).fields.len() {
             if form(&app).focused_key() == "disk_controller" {
                 break;
             }
             press(&mut app, [KeyCode::Down]);
         }
-        press(&mut app, [KeyCode::Right]);
-        let mut vm = vm_row("t").vm.unwrap();
-        apply_edit(&mut vm, form(&app), None).unwrap();
-        assert_eq!(vm.config.q35.unwrap().disk_controller, DiskController::Nvme);
-        // virtio is the next, and SATA again after it.
+        // virtio is the next, then SATA, each saved as picked.
         press(&mut app, [KeyCode::Right]);
         assert_eq!(form(&app).choice("disk_controller"), "virtio");
         let mut vm = vm_row("t").vm.unwrap();
         apply_edit(&mut vm, form(&app), None).unwrap();
         assert_eq!(
             vm.config.q35.unwrap().disk_controller,
-            DiskController::Virtio
+            Some(DiskController::Virtio)
         );
         press(&mut app, [KeyCode::Right]);
         assert_eq!(form(&app).choice("disk_controller"), "ahci");
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(
+            vm.config.q35.unwrap().disk_controller,
+            Some(DiskController::Ahci)
+        );
+        // NVMe again names none still: the start moves it.
+        press(&mut app, [KeyCode::Right]);
+        assert_eq!(form(&app).choice("disk_controller"), "nvme");
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.q35.unwrap().disk_controller, None);
+    }
+
+    /// A VM's edit form shows its refresh rate, auto where it has none, and saves what is typed
+    /// there: a number of hertz, or auto for none; 0 is refused with the rate's own message.
+    #[test]
+    fn the_edit_form_takes_a_refresh_rate() {
+        let mut row = vm_row("t");
+        let c = &mut row.vm.as_mut().unwrap().config;
+        c.graphics = None;
+        c.display.refresh_rate = Some(59.94);
+        let mut app = test_app(vec![row]);
+        app.open_edit();
+        assert_eq!(form(&app).text("refresh_rate"), "59.94");
+        let mut vm = app.rows[0].vm.as_ref().unwrap().clone();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.display.refresh_rate, Some(59.94));
+        let mut typed = |rate: &str| {
+            let Some(Overlay::Form(_, f)) = &mut app.overlay else {
+                unreachable!()
+            };
+            let field = (f.fields.iter_mut()).find(|f| f.key == "refresh_rate");
+            if let Some(form::Value::Text { text, .. }) = field.map(|f| &mut f.value) {
+                *text = rate.into();
+            }
+            apply_edit(&mut vm, form(&app), None).map(|()| vm.config.display.refresh_rate)
+        };
+        assert_eq!(typed("120").unwrap(), Some(120.0));
+        assert_eq!(typed("auto").unwrap(), None);
+        let e = typed("0").unwrap_err().to_string();
+        assert!(e.contains("a refresh rate is 1 to 1000 Hz, not 0"), "{e}");
     }
 
     /// A VM's edit form shows the resolution and borderless on reims-vgpu, and hides them on
@@ -5089,9 +5223,12 @@ mod tests {
         app.open_edit();
         assert_eq!(form(&app).choice("graphics"), "reims-vgpu");
         assert!(form(&app).is_shown("borderless") && form(&app).is_shown("resolution"));
+        assert!(form(&app).is_shown("refresh_rate"));
+        assert_eq!(form(&app).text("refresh_rate"), "auto");
         let mut vm = app.rows[0].vm.as_ref().unwrap().clone();
         apply_edit(&mut vm, form(&app), None).unwrap();
         assert_eq!(vm.config.graphics, Some(Graphics::ReimsVgpu));
+        assert_eq!(vm.config.display.refresh_rate, None, "auto keeps none");
         for _ in 0..form(&app).fields.len() {
             if form(&app).focused_key() == "graphics" {
                 break;

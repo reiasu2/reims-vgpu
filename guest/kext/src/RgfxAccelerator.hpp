@@ -97,7 +97,8 @@ enum {
 // unlock seed (rgfxSurfaceUnlockSeedExported), SubmitBatch's publish of a queue's ring,
 // OpenContext's doorbell page, on x86-64 CpuPats (RgfxPat.hpp), ZeroedBlocks (RgfxBlockZero.hpp),
 // Pool and PoolAddresses, which Features leaves out where the device has no pool (poolMemory),
-// PrivateBlocks, ImportAddresses, UnchangingPages and SoleHolderPages. Each bit is set by the
+// PrivateBlocks, ImportAddresses, UnchangingPages, SoleHolderPages and GpuTime, which Features
+// leaves out before macOS 26 (rgfxGpuTimeRelease, RgfxGpuTime.hpp). Each bit is set by the
 // change that lands its call.
 constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePagesChunked |
@@ -117,7 +118,8 @@ constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePrivateBlocks |
                                           kRgfxKextFeatureImportAddresses |
                                           kRgfxKextFeatureUnchangingPages |
-                                          kRgfxKextFeatureSoleHolderPages;
+                                          kRgfxKextFeatureSoleHolderPages |
+                                          kRgfxKextFeatureGpuTime;
 
 class RgfxAccelerator;
 class RgfxAcceleratorUserClient;
@@ -378,6 +380,10 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       OSDictionary *properties, IOUserClient **handler) override;
 
+	// GPU time a client charged (RgfxGpuTime.hpp): summed into the device's busy time, whose share
+	// of each second the accelerator publishes (PerformanceStatistics). Any thread, no lock held.
+	void addGpuBusy(uint64_t ns);
+
 	// Reached from the user client. The BAR-2 device region to map into the Metal
 	// client's task (retained for the caller), and the doorbell write that wakes the
 	// host's consumer of ring `ringId`.
@@ -394,6 +400,14 @@ public:
 	// draws.10k's encode took 7.7 ms with the spans write-back, 1.05-1.3 ms write-combined.
 	// Defined with the contexts' state (RgfxAcceleratorContexts.cpp).
 	IODeviceMemory *copyWriteCombinedRegion() const;
+	// BAR 5, the scanouts of displays 1 and up, whose byte x is region offset
+	// RGFX_SCANOUTS_OFFSET + x (RgfxDisplayTable.hpp, rgfxDisplayRoom), retained for the caller:
+	// null where the framebuffer did not take DISPLAY_CONNECT, or the BAR is short of the span.
+	// Defined with the contexts' state (RgfxAcceleratorContexts.cpp).
+	IODeviceMemory *copyScanouts();
+	// The region offsets a client's window covers (RgfxAcceleratorUserClient::openWindow): BAR
+	// 2's, and BAR 5's past them where the framebuffer took DISPLAY_CONNECT.
+	UInt64 windowSpan();
 	// The device's Shared pool (RgfxPoolBlocks.hpp), defined with the contexts' state: its range
 	// as a descriptor of its own, made at the first call where the kext took RGFX_FEATURE_POOL
 	// and the device reads a range of it, and kept for the kernel's life (not retained for the

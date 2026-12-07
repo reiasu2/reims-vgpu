@@ -10,7 +10,8 @@
 //! Apple (reims_util.rs), before the VM's directory is made, so a download stopped part way leaves
 //! no VM half made, or one given. An installer is used in place, except a DMG, which qemu-img
 //! converts to a raw image in the VM's directory, saying how far it is ([`installer_media`]). A
-//! VM's settings name its graphics: reims-vgpu's own device unless the create chose another.
+//! VM's settings name its graphics: reims-vgpu's own device unless the create chose another, and
+//! its system disk's controller: NVMe ([`DiskController`]).
 //!
 //! An arm64 VM (`vmapple-arm64`) is macOS restored from an IPSW onto a new raw disk
 //! (restore.rs), with the auxiliary storage and ECID the restore leaves beside it, on reims-vgpu's
@@ -90,6 +91,8 @@ pub struct Spec {
     /// Its network card: on unless said off (an offline installer installs best without one).
     pub network: bool,
     pub ssh_port: Option<u16>,
+    /// The host ports forwarded into the guest over user networking ([`Forward`]).
+    pub forwards: Vec<Forward>,
     pub mac: Option<String>,
     // q35
     pub disk_cache: Option<DiskCache>,
@@ -97,6 +100,9 @@ pub struct Spec {
     pub macos: Option<Download>,
     pub opencore: Option<PathBuf>,
     pub installer: Option<PathBuf>,
+    /// The macOS installer's language, as NVRAM's prev-lang:kbd holds it (`en-US:0`); empty
+    /// leaves it unset, so the installer asks.
+    pub prev_lang: String,
     // vmapple
     /// The IPSW an arm64 VM's macOS is restored from: its path, or `latest`, the current macOS,
     /// downloaded from Apple (ipsw.rs).
@@ -119,11 +125,13 @@ impl Spec {
             audio: true,
             network: true,
             ssh_port: None,
+            forwards: Vec::new(),
             mac: None,
             disk_cache: None,
             macos: None,
             opencore: None,
             installer: None,
+            prev_lang: String::new(),
             ipsw: None,
         }
     }
@@ -291,13 +299,21 @@ pub fn create_with(
                 DOWNLOAD_ELSEWHERE,
             )?;
         }
-        // A macOS whose x86-64 guests the host's CPU cannot run is refused before its download
-        // where the asked version names it, and after it where only the download does (a build).
-        let asked = asked_major(&d.version, &reims_util::versions);
-        if let Some(why) = asked.and_then(crate::host::without_avx2) {
-            bail!("{why}");
+        // A macOS below 11, which reims-ctl does not download, and one whose x86-64 guests the
+        // host's CPU cannot run, are refused before the download where the asked version names
+        // it, by reims-util's whole list, and after it where only the download does (a build).
+        if let Some(v) = asked_version(&d.version, &reims_util::listed) {
+            if !reims_util::downloads(&v) {
+                bail!("{}", reims_util::not_downloaded(&v));
+            }
+            if let Some(why) = crate::host::without_avx2(reims_util::major(&v)) {
+                bail!("{why}");
+            }
         }
         let i = reims_util::installer(&d, progress)?;
+        if !reims_util::downloads(&i.version) {
+            bail!("{}", reims_util::not_downloaded(&i.version));
+        }
         if let Some(why) = crate::host::without_avx2(reims_util::major(&i.version)) {
             bail!("{why}");
         }
@@ -1099,26 +1115,31 @@ fn claim(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
     })
 }
 
-/// The number of the macOS `asked` names, as `--macos` takes it, without a download: a number
-/// ("26") or a release ("26.6.2") by itself, a name ("tahoe") or `latest` by reims-util's list of
-/// `versions`, newest first. None for a build ("25G83"), which only its download names, or where
-/// the list cannot be read.
-fn asked_major(
+/// The version of the macOS `asked` names, as `--macos` takes it, without a download: a number
+/// ("26") or a release ("26.6.2") by itself, a name or `latest` by reims-util's list of
+/// `versions`, newest first, as that macOS's number ("26"). A name is taken in the forms
+/// reims-util takes: its slug or its name, in any case, with or without spaces, hyphens and
+/// "macOS" before it ("high-sierra", "High Sierra", "highsierra", "macOS High Sierra"). None for
+/// a build ("25G83"), which only its download names, or where the list cannot be read.
+fn asked_version(
     asked: &str,
     versions: &dyn Fn() -> Result<Vec<reims_util::Version>>,
-) -> Option<u32> {
-    let a = asked.trim();
+) -> Option<String> {
+    let a = asked.trim().to_ascii_lowercase();
+    let a = a.strip_prefix("macos").unwrap_or(&a).trim();
     let first = a.split('.').next().unwrap_or_default();
     if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
-        return first.parse().ok();
+        return Some(a.to_string());
     }
     let list = versions().ok()?;
-    let v = if a.eq_ignore_ascii_case("latest") {
+    let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '-'], "");
+    let v = if a == "latest" {
         list.first()
     } else {
-        list.iter().find(|v| v.slug.eq_ignore_ascii_case(a))
+        list.iter()
+            .find(|v| squash(&v.slug) == squash(a) || squash(v.short_name()) == squash(a))
     }?;
-    v.number().split('.').next()?.parse().ok()
+    Some(v.number().to_string())
 }
 
 fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageFormat) -> VmConfig {
@@ -1143,6 +1164,7 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
             enabled: spec.network,
             mac: spec.mac.clone().unwrap_or_else(random_mac),
             ssh_port: spec.ssh_port.and_then(ssh_port),
+            forwards: spec.forwards.clone(),
         },
         logs: Logs {
             enabled: spec.logs,
@@ -1188,12 +1210,27 @@ fn qemu_img(profile: Profile, args: &[&std::ffi::OsStr]) -> Result<()> {
 /// keys and the button for 180 s, and System Events' `shut down` for 120 s, while `sudo shutdown
 /// -h now` over SSH, which no stop can send without the guest's password, powered it off in 6 s;
 /// on the image it booted from before (`--opencore`), Setup Assistant did not run, and the keys
-/// shut it down within 20 s. None where the disk is new, or an image is given.
+/// shut it down within 20 s. On reims-vgpu's own device a stop also asks the guest's drivers,
+/// which shut Setup Assistant down from the second boot on them: the first writes the launchd
+/// job that does it (docs/graphics-kext/design.md, "The stop request"), so only a stop in that
+/// boot powers off. On VMware SVGA no driver of ours runs. None where the disk is new, or an
+/// image is given.
 fn new_mac_note(spec: &Spec) -> Option<&'static str> {
-    (matches!(spec.disk, Some(DiskSource::Existing { .. })) && spec.opencore.is_none()).then_some(
-        "macOS on this disk will boot on a new Mac (a new serial number and UUID), so it opens \
+    if !matches!(spec.disk, Some(DiskSource::Existing { .. })) || spec.opencore.is_some() {
+        return None;
+    }
+    Some(
+        if spec.graphics.unwrap_or_default() == Graphics::ReimsVgpu {
+            "macOS on this disk will boot on a new Mac (a new serial number and UUID), so it opens \
+         Setup Assistant once. From the second boot on reims-vgpu's drivers, a stop with a \
+         timeout shuts Setup Assistant down; the first boot on them sets that up, and a stop in \
+         that boot powers the VM off at its timeout, so finish Setup Assistant in the VM's window \
+         then. --opencore with the image the disk booted from keeps its Mac"
+        } else {
+            "macOS on this disk will boot on a new Mac (a new serial number and UUID), so it opens \
          Setup Assistant once: finish it in the VM's window, since until then it does not shut \
-         down when asked. --opencore with the image the disk booted from keeps its Mac",
+         down when asked. --opencore with the image the disk booted from keeps its Mac"
+        },
     )
 }
 
@@ -1216,11 +1253,14 @@ fn image_beside(disk: &Path) -> Option<PathBuf> {
 /// serial number, MLB and ROM. A VM given that disk in place runs the VM's own macOS, never
 /// beside it (runtime.rs refuses a start on a disk another VM runs on), so it keeps the Mac.
 /// `progress` hears why an image beside the disk is not taken.
+/// The image beside the disk, the Mac it presents and the installer's language it sets, where it
+/// sets one: an image made for the disk keeps that Mac, and its language, as a renewal of the
+/// image does.
 fn disks_mac(
     spec: &Spec,
     copy_of: Option<&str>,
     progress: &mut dyn FnMut(&str),
-) -> Option<(PathBuf, Identity)> {
+) -> Option<(PathBuf, Identity, String)> {
     let Some(DiskSource::Existing { path, .. }) = &spec.disk else {
         return None;
     };
@@ -1234,11 +1274,17 @@ fn disks_mac(
         ));
         return None;
     }
-    match ImageFormat::detect(&image)
-        .and_then(|f| opencore::Config::read(&image, f))
-        .and_then(|c| c.identity())
-    {
-        Ok(id) => Some((image, id)),
+    match ImageFormat::detect(&image).and_then(|f| opencore::Config::read(&image, f)) {
+        Ok(c) => match c.identity() {
+            Ok(id) => Some((image, id, c.prev_lang().unwrap_or_default())),
+            Err(e) => {
+                progress(&format!(
+                    "could not read the Mac {} presents: {e:#}",
+                    paths::tilde(&image)
+                ));
+                None
+            }
+        },
         Err(e) => {
             progress(&format!(
                 "could not read the Mac {} presents: {e:#}",
@@ -1350,23 +1396,30 @@ fn make_q35(
     let mac = spec
         .mac
         .clone()
-        .or_else(|| kept.as_ref().and_then(|(_, id)| mac_of_rom(&id.rom)))
+        .or_else(|| kept.as_ref().and_then(|(_, id, _)| mac_of_rom(&id.rom)))
         .unwrap_or_else(random_mac);
     let (oc_name, oc_format) = match &spec.opencore {
         None => {
             let kexts = reims_util::kext_args(graphics)?;
             let image = dir.join("opencore.qcow2");
             match &kept {
-                Some((beside, id)) => {
+                Some((beside, id, beside_lang)) => {
                     progress(&format!(
                         "presenting the Mac {} presents, the one macOS on this disk ran on: {}",
                         paths::tilde(beside),
                         reims_util::mac_named(&id.model)
                     ));
-                    reims_util::opencore_presenting(&image, id, &kexts, progress)?;
+                    // A renewal of the disk's image keeps its installer language; an image made
+                    // from the disk does too, unless --prev-lang names another.
+                    let prev_lang = if spec.prev_lang.is_empty() {
+                        beside_lang.clone()
+                    } else {
+                        spec.prev_lang.clone()
+                    };
+                    reims_util::opencore_presenting(&image, id, &kexts, &prev_lang, progress)?;
                 }
                 None => {
-                    reims_util::opencore(&image, &mac, macos, &kexts, progress)?;
+                    reims_util::opencore(&image, &mac, macos, &kexts, &spec.prev_lang, progress)?;
                     if let Some(note) = new_mac_note(spec) {
                         progress(note);
                     }
@@ -1425,7 +1478,7 @@ fn make_q35(
         installer,
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
-        disk_controller: DiskController::Ahci,
+        disk_controller: Some(DiskController::Nvme),
         disk_cache: spec.disk_cache.unwrap_or_default(),
         disk_port: 3,
     });
@@ -1736,9 +1789,9 @@ mod tests {
     use super::*;
 
     /// The macOS `--macos` asks for is known before its download by its number, its release, its
-    /// name or `latest`, the newest of reims-util's list; a build is not, nor a name where the
-    /// list can't be read. A create refuses macOS 13 and later before its download on a CPU
-    /// without AVX2 by it (crate::host::without_avx2).
+    /// name in any form reims-util takes or `latest`, the newest of reims-util's list; a build is
+    /// not, nor a name where the list can't be read. A create refuses macOS below 11, and macOS
+    /// 13 and later on a CPU without AVX2 (crate::host::without_avx2), before its download by it.
     #[test]
     fn the_asked_macos_is_known_before_its_download_but_a_build_s() {
         let v = |name: &str, slug: &str| reims_util::Version {
@@ -1749,16 +1802,91 @@ mod tests {
             Ok(vec![
                 v("macOS Tahoe 26", "tahoe"),
                 v("macOS Sequoia 15", "sequoia"),
+                v("macOS Big Sur 11", "big-sur"),
+                v("macOS High Sierra 10.13", "high-sierra"),
             ])
         };
-        assert_eq!(asked_major("26", &list), Some(26));
-        assert_eq!(asked_major("26.6.2", &list), Some(26));
-        assert_eq!(asked_major("15.7.4", &list), Some(15));
-        assert_eq!(asked_major("tahoe", &list), Some(26));
-        assert_eq!(asked_major("Sequoia", &list), Some(15));
-        assert_eq!(asked_major("latest", &list), Some(26));
-        assert_eq!(asked_major("25G83", &list), None);
-        assert_eq!(asked_major("tahoe", &|| bail!("no reims-util")), None);
+        let asked = |a: &str| asked_version(a, &list);
+        assert_eq!(asked("26").as_deref(), Some("26"));
+        assert_eq!(asked("26.6.2").as_deref(), Some("26.6.2"));
+        assert_eq!(asked("15.7.4").as_deref(), Some("15.7.4"));
+        assert_eq!(asked("macOS 10.15").as_deref(), Some("10.15"));
+        assert_eq!(asked("tahoe").as_deref(), Some("26"));
+        assert_eq!(asked("Sequoia").as_deref(), Some("15"));
+        for name in ["big-sur", "Big Sur", "bigsur", "macOS Big Sur"] {
+            assert_eq!(asked(name).as_deref(), Some("11"), "{name}");
+        }
+        for name in [
+            "high-sierra",
+            "High Sierra",
+            "HIGHSIERRA",
+            "macOS High Sierra",
+        ] {
+            assert_eq!(asked(name).as_deref(), Some("10.13"), "{name}");
+        }
+        assert_eq!(asked("latest").as_deref(), Some("26"));
+        assert_eq!(asked("25G83"), None);
+        assert_eq!(asked("cheetah"), None);
+        assert_eq!(asked_version("tahoe", &|| bail!("no reims-util")), None);
+    }
+
+    /// A create refuses macOS below 11, which reims-ctl does not download, before any download
+    /// where `--macos` names it, by number, release or a name reims-util's whole list gives
+    /// one, and after the download where only that names it (a build): reims-util downloads
+    /// nothing in the first case, and no VM is made in either.
+    #[test]
+    fn a_create_refuses_to_download_macos_below_11() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-below-11");
+        let downloaded = env.root.join("downloaded");
+        let list = r#"{"event":"done","result":[{"name":"macOS Tahoe 26","slug":"tahoe"},{"name":"macOS Big Sur 11","slug":"big-sur"},{"name":"macOS Catalina 10.15","slug":"catalina"},{"name":"macOS High Sierra 10.13","slug":"high-sierra"}]}"#;
+        // A build's offline installer, which turns out to be macOS 10.15.7's.
+        let done =
+            r#"{"event":"done","result":{"installer":{"version":"10.15.7"},"image":"/x.img"}}"#;
+        let script = format!(
+            "#!/bin/sh\nif [ \"$2 $3\" = 'online-installer list' ]; then echo '{list}'; exit; fi\n\
+             touch '{}'\necho '{done}'\n",
+            downloaded.display()
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        let dir = env.root.join("vms/t");
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let refused = |version: &str, offline: bool| {
+            let spec = Spec {
+                dir: Some(dir.clone()),
+                profile: Some(Profile::Q35X86_64),
+                disk: Some(DiskSource::New { size_mib: 1024 }),
+                macos: Some(Download {
+                    version: version.into(),
+                    offline,
+                }),
+                ..Spec::new("t")
+            };
+            let e = format!("{:#}", create(spec, host, &mut |_| {}).unwrap_err());
+            assert!(!dir.exists(), "{version}: {e}");
+            assert!(Registry::load().unwrap().find("t").is_none(), "{version}");
+            e
+        };
+        let not = |v: &str| format!("reims-ctl downloads macOS 11 and later, not macOS {v}");
+        for (asked, v) in [
+            ("10.15", "10.15"),
+            ("10.15.7", "10.15.7"),
+            ("10", "10"),
+            ("catalina", "10.15"),
+            ("High Sierra", "10.13"),
+            ("macOS High Sierra", "10.13"),
+        ] {
+            assert_eq!(refused(asked, false), not(v), "{asked}");
+            assert_eq!(refused(asked, true), not(v), "{asked} offline");
+            assert!(!downloaded.exists(), "{asked}: reims-util downloaded");
+        }
+        // A build is downloaded first, and refused once its download names macOS 10.15.7.
+        assert_eq!(refused("19H15", true), not("10.15.7"));
+        assert!(downloaded.exists());
     }
 
     thread_local! {
@@ -2478,6 +2606,27 @@ esac
         assert_eq!(config(&spec).network.ssh_port, Some(2222));
     }
 
+    /// The forwards `create --forward` was given are the new VM's, and a VM made
+    /// without any has none.
+    #[test]
+    fn a_new_vms_forwards_are_the_ones_given() {
+        let mut spec = Spec::new("t");
+        let config = |spec: &Spec| {
+            base_config(
+                spec,
+                Profile::Q35X86_64,
+                "disk.qcow2".into(),
+                ImageFormat::Qcow2,
+            )
+        };
+        assert!(config(&spec).network.forwards.is_empty());
+        spec.forwards = vec![
+            Forward::parse("tcp:0.0.0.0:1445-:445").unwrap(),
+            Forward::parse("udp:127.0.0.1:5353-:5353").unwrap(),
+        ];
+        assert_eq!(config(&spec).network.forwards, spec.forwards);
+    }
+
     /// `qemu-img convert -p` prints its progress as `    (12.50/100%)`, each over the last.
     #[test]
     fn a_conversions_progress_is_read_as_whole_percents() {
@@ -2530,6 +2679,18 @@ esac
             note.contains("Setup Assistant") && note.contains("--opencore"),
             "{note}"
         );
+        // On reims-vgpu's device the drivers' stop request ends Setup Assistant from the second
+        // boot on them; on VMware SVGA nothing of ours runs, so it never does.
+        assert!(note.contains("From the second boot"), "{note}");
+        let svga = Spec {
+            graphics: Some(Graphics::VmwareSvga),
+            ..spec(existing(), None)
+        };
+        let note = new_mac_note(&svga).expect("a note");
+        assert!(
+            note.contains("does not shut down when asked") && !note.contains("second boot"),
+            "{note}"
+        );
         assert_eq!(
             new_mac_note(&spec(existing(), Some("/vms/mac/opencore.qcow2"))),
             None
@@ -2539,11 +2700,11 @@ esac
     }
 
     /// A create given an existing disk and no image makes the VM an image presenting the Mac the
-    /// image beside the disk presents, the one its macOS ran on, with OVMF beside it, and gives
-    /// the VM's network card that Mac's ROM: macOS on the disk sees no new Mac, so it opens no
-    /// Setup Assistant, which held up every stop (`new_mac_note`). Where no image is beside the
-    /// disk, the image presents a Mac of its own, with the VM's card as its ROM, and the create
-    /// says what that does. A MAC given is the VM's either way. A copy of the disk of a VM
+    /// image beside the disk presents, the one its macOS ran on, with OVMF beside it, and gives the
+    /// VM's network card that Mac's ROM: macOS on the disk sees no new Mac, so it opens no Setup
+    /// Assistant, which ignores a stop's keys and power button (`new_mac_note`). Where no image is
+    /// beside the disk, the image presents a Mac of its own, with the VM's card as its ROM, and the
+    /// create says what that does. A MAC given is the VM's either way. A copy of the disk of a VM
     /// reims-ctl has runs beside that VM, so it is a Mac of its own; given in place, that disk
     /// keeps its Mac.
     #[test]
@@ -2649,6 +2810,43 @@ esac
         let (_, given, said) = create_in("same", kepts, ImportMode::InPlace, None);
         assert_eq!(value(&given, "--serial").as_deref(), Some("C02D40VEPN5T"));
         assert!(!said.contains("Setup Assistant"), "{said}");
+    }
+
+    /// A create puts an x86-64 VM's system disk on NVMe, and its settings name it: settings that
+    /// name no controller are those of a VM made before NVMe was the default, whose disk a start
+    /// moves from SATA (`Q35::moves_to_nvme`).
+    #[test]
+    fn a_created_x86_64_vm_has_its_disk_on_nvme() {
+        use crate::host::{Arch, Os};
+        use crate::opencore::tests::{image, plist, qcow2};
+        let env = crate::testenv::Env::new("create-nvme");
+        let made = env.root.join("made.qcow2");
+        std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
+        let script = format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+             echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+            made = made.display(),
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        std::fs::write(env.root.join("disk.img"), b"a disk").unwrap();
+        let mut spec = Spec::new("mac");
+        spec.dir = Some(env.root.join("vms/mac"));
+        spec.disk = Some(DiskSource::Existing {
+            path: env.root.join("disk.img"),
+            mode: ImportMode::Copy,
+        });
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let vm = create(spec, host, &mut |_| {}).unwrap();
+        assert_eq!(
+            vm.config.q35.as_ref().unwrap().disk_controller,
+            Some(DiskController::Nvme)
+        );
+        let saved = std::fs::read_to_string(vm.dir.join(crate::vm::CONFIG_FILE)).unwrap();
+        assert!(saved.contains("disk_controller = \"nvme\"\n"), "{saved}");
     }
 
     /// A create given an OpenCore image copies it, and names the Mac it presents with the macOS

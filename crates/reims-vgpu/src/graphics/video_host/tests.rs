@@ -9,7 +9,7 @@ use reims_vgpu_video::core::backend::DeviceWrite;
 use reims_vgpu_video::core::device_memory::GuestTarget;
 use reims_vgpu_video::core::device_memory::MemoryLife;
 use reims_vgpu_video::core::device_wait::Unfinished;
-use reims_vgpu_video::core::runtime::StdRuntime;
+use reims_vgpu_video::core::runtime::{Counted, StdRuntime};
 use reims_vgpu_vulkan::core::testkit::FakePlatform;
 use reims_vgpu_vulkan::core::testkit::calllog::Arg;
 use reims_vgpu_vulkan::core::testkit::objects::CompleteOn;
@@ -62,7 +62,6 @@ fn bytes(b: &FakeBuffer) -> Vec<u8> {
 
 /// A plane's clear to zeros as the surface cache makes it (`shapes::zeros_pass`): a render pass
 /// whose one colour attachment is `image`, loaded by a clear and stored.
-#[cfg(unix)]
 fn zeros_pass(
     p: &FakePlatform,
     image: &<P as Platform>::Texture,
@@ -102,8 +101,8 @@ enum Picture {
     Fill(u8, Log),
     /// The same by `Landing::copy_rows`.
     Cpu(u8, Log),
-    /// As `Fill`, once `go` is sent.
-    Gated(u8, Log, mpsc::Receiver<()>),
+    /// As `Fill`, once its gate opens, said as it reaches the gate.
+    Gated(u8, Log, Gate),
     /// A failure to land.
     Fail,
     /// A failure to land once `go` is sent, after its decode was said done.
@@ -129,23 +128,59 @@ enum Picture {
     GpuCopied,
     /// A failure to land in the output's device caches, which the hardware wrote, its work
     /// stopped ([`Landing::failed_in_caches`]).
-    #[cfg(unix)]
     FailInCaches,
     /// A failure to land in the output's device caches whose work ran past its deadline: the
     /// work it keeps on the landing's thread, where it keeps one, which its device is done with
     /// once the flag is set ([`Stuck`]).
-    #[cfg(unix)]
     StallInCaches(Option<Arc<AtomicBool>>),
     /// A failure to land in the output's pages, where they lie, whose work ran past its
     /// deadline, as NVDEC's copies into the pages or VA-API's video processing into their import
     /// fail: the work it keeps on the landing's thread, which its device is done with once the
     /// flag is set ([`Stuck`]).
     StallInPages(Arc<AtomicBool>),
+    /// A failure to land whose work ran past its deadline and writes nothing the landing lent
+    /// ([`Unlent`]), as NVDEC's decode past its deadline before its copies were made: in the
+    /// output's device caches ([`Landing::failed_in_caches`]) where the flag says so, else in its
+    /// pages. The work is kept on the landing's thread until the given flag is set.
+    StallUnlent(Arc<AtomicBool>, bool),
     /// Copied into the output's device caches by the VA-API arm's GPU copier, as it lands a
     /// picture the driver declined to write there (`super::vaapi`'s `gpu_copy`), from a scratch
     /// the picture leaves as the copier made it ([`Blank`]).
     #[cfg(target_os = "linux")]
     CopiedByGpu(Arc<Mutex<ScratchCopier<P>>>),
+}
+
+/// Where a picture of the test's waits before it lands ([`Picture::Gated`]): it says on `at` that
+/// it reached the gate, then waits for `go`.
+struct Gate {
+    at: mpsc::Sender<()>,
+    go: mpsc::Receiver<()>,
+}
+
+/// The test's side of a [`Gate`]: whether the landing thread reached it, and its opening.
+struct GateKey {
+    at: mpsc::Receiver<()>,
+    go: mpsc::Sender<()>,
+}
+
+/// A closed gate, and its key.
+fn gate() -> (GateKey, Gate) {
+    let (at, reached) = mpsc::channel();
+    let (go, gated) = mpsc::channel();
+    (GateKey { at: reached, go }, Gate { at, go: gated })
+}
+
+impl GateKey {
+    /// Whether the landing thread reached the gate within 10 s, where it holds its picture, its
+    /// landing not begun: a test knows it is there, where a real sleep only hopes it is.
+    fn reached(&self) -> bool {
+        self.at.recv_timeout(Duration::from_secs(10)).is_ok()
+    }
+
+    /// Opens the gate.
+    fn open(&self) {
+        self.go.send(()).unwrap();
+    }
 }
 
 /// A 96x64 picture of 8 bits, the size of [`planes`]' luma plane, whose source leaves the
@@ -190,6 +225,20 @@ impl Unfinished for Stuck {
     }
 }
 
+/// A stalled picture's work that writes nothing the landing lent ([`Unfinished::writes_lent`]),
+/// as NVDEC's decode past its deadline before its copies were made: kept until the flag is set.
+struct Unlent(Arc<AtomicBool>);
+
+impl Unfinished for Unlent {
+    fn finished(&mut self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn writes_lent(&self) -> bool {
+        false
+    }
+}
+
 impl HostPicture<P> for Picture {
     fn land(self: Box<Self>, to: &mut Landing<'_, P>) -> Result<(), BackendError> {
         let fill = |to: &mut Landing<'_, P>, fill: u8, log: &Log| {
@@ -212,8 +261,9 @@ impl HostPicture<P> for Picture {
         };
         match *self {
             Picture::Fill(n, log) => fill(to, n, &log),
-            Picture::Gated(n, log, go) => {
-                go.recv().unwrap();
+            Picture::Gated(n, log, gate) => {
+                let _ = gate.at.send(());
+                gate.go.recv().unwrap();
                 fill(to, n, &log)
             }
             Picture::Cpu(n, log) => {
@@ -285,12 +335,10 @@ impl HostPicture<P> for Picture {
                 to.copied_by_gpu();
                 Ok(())
             }
-            #[cfg(unix)]
             Picture::FailInCaches => {
                 let failed = "the hardware failed the decode".into();
                 Err(to.failed_in_caches(&[to.luma], Failed::Stopped, failed))
             }
-            #[cfg(unix)]
             Picture::StallInCaches(kept) => {
                 let since = KeptMark::here();
                 if let Some(done) = kept {
@@ -305,6 +353,18 @@ impl HostPicture<P> for Picture {
                 let runtime = StdRuntime::shared();
                 Lingering::process(&runtime).keep("a test's stalled write", Box::new(Stuck(done)));
                 Err("the hardware's write ran past its deadline".into())
+            }
+            Picture::StallUnlent(done, in_caches) => {
+                let since = KeptMark::here();
+                let runtime = StdRuntime::shared();
+                Lingering::process(&runtime)
+                    .keep("a test's stalled decode", Box::new(Unlent(done)));
+                let failed = "the hardware's decode ran past its deadline".into();
+                if in_caches {
+                    Err(to.failed_in_caches(&[to.luma], Failed::Stalled(since), failed))
+                } else {
+                    Err(failed)
+                }
             }
             #[cfg(target_os = "linux")]
             Picture::CopiedByGpu(copier) => {
@@ -406,7 +466,6 @@ fn planes<'a>(
         cache: None,
         rows_room: None,
         image: None,
-        #[cfg(unix)]
         surface: None,
         #[cfg(windows)]
         drawn: None,
@@ -685,13 +744,11 @@ fn a_picture_the_gpu_copied_from_a_scratch_counts_as_staged_by_the_hardware() {
 }
 
 /// A cache's surface memory that keeps the session's signalled value at each acquire said of it.
-#[cfg(unix)]
 struct Acquires {
     event: <P as Platform>::SharedEvent,
     seen: Mutex<Vec<u64>>,
 }
 
-#[cfg(unix)]
 impl reims_vgpu_vulkan::core::platform::resource::SurfaceMemory for Acquires {
     fn export(&self) -> Result<ExportedMemory, String> {
         Err("the test's memory exports nothing".to_owned())
@@ -718,7 +775,6 @@ impl reims_vgpu_vulkan::core::platform::resource::SurfaceMemory for Acquires {
 /// A session whose decodes land in one output whose luma plane lies in a device cache over
 /// [`Acquires`], which keeps the session's signalled value at each acquire: the session, the
 /// memory, and a decode into the output.
-#[cfg(unix)]
 struct InCache {
     s: HostVideoSession<P>,
     memory: Arc<Acquires>,
@@ -728,7 +784,6 @@ struct InCache {
     texture: <P as Platform>::Texture,
 }
 
-#[cfg(unix)]
 impl InCache {
     fn new(p: &FakePlatform, answers: Vec<Result<Option<Picture>, BackendError>>) -> Self {
         use reims_vgpu_vulkan::core::platform::values::TextureDesc;
@@ -782,7 +837,6 @@ impl InCache {
 /// what the hardware left there. It is counted failed and its command buffer completes failed,
 /// as any failure to land. One whose work ran past its deadline (a stall) and kept nothing is
 /// said written at once too.
-#[cfg(unix)]
 #[test]
 fn a_failed_landing_in_a_cache_says_it_written_before_its_signal() {
     let p = FakePlatform::new();
@@ -833,7 +887,6 @@ fn signalled_within(s: &HostVideoSession<P>, value: u64, within: Duration) -> bo
 /// ([`Landing::failed_in_caches`]): no read of the cache comes before its acquire. Until then the
 /// session signals nothing, the later pictures' landings behind it; the next picture lands after
 /// it as any.
-#[cfg(unix)]
 #[test]
 fn a_stalled_landing_in_a_cache_says_it_written_once_its_kept_work_is_let_go() {
     let p = FakePlatform::new();
@@ -902,6 +955,94 @@ fn a_stalled_landing_whose_kept_work_is_not_let_go_ends_the_process() {
         "held to its bound"
     );
     for done in [&before, &elsewhere, &stuck] {
+        done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Named mistake (a boot's NVDEC decode on an RTX 2080, 12-05): a picture's decode ran past its
+/// deadline before its copies into the output's caches were made, so the work it kept could
+/// write the decoder's own surface alone, and the landing held for it as for a write into the
+/// caches until the process died, 10 s on. A stalled landing whose kept work writes nothing the
+/// landing lent (`Unfinished::writes_lent`) fails at once, in its caches as in its pages: its
+/// value signalled while the work is still kept, the caches said written before it, no held
+/// stall counted; the next picture lands as any, and the process lives.
+#[test]
+fn a_stalled_landing_whose_kept_work_writes_nothing_lent_fails_at_once() {
+    use crate::platform::counted;
+    let held = counted(STALL_HELD_CODE);
+    let p = FakePlatform::new();
+    let in_caches = Arc::new(AtomicBool::new(false));
+    let answers = vec![
+        Ok(Some(Picture::StallUnlent(Arc::clone(&in_caches), true))),
+        Ok(Some(Picture::FailInCaches)),
+    ];
+    let c = InCache::new(&p, answers);
+    let stalled = c.decode();
+    let next = c.decode();
+    assert!(
+        signalled_within(&c.s, 2, Duration::from_secs(2)),
+        "signalled with the work still kept"
+    );
+    assert_eq!(
+        *c.memory.seen.lock(),
+        [0, 1],
+        "said written before each signal"
+    );
+    assert!(stalled.landed.as_deref().is_some_and(Landed::failed));
+    assert!(next.landed.is_some());
+    let log = Log::default();
+    let in_pages = Arc::new(AtomicBool::new(false));
+    let answers = vec![
+        Ok(Some(Picture::StallUnlent(Arc::clone(&in_pages), false))),
+        Ok(Some(Picture::CpuOnly(7, SHORT))),
+    ];
+    let s = session(&p, answers, &log);
+    let bitstream = buffer(&p, 4096, STORAGE_SHARED);
+    let pages = buffer(&p, 16384, STORAGE_SHARED);
+    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let stalled = s.decode(&d()).unwrap();
+    let next = s.decode(&d()).unwrap();
+    assert!(
+        signalled_within(&s, 2, Duration::from_secs(2)),
+        "signalled with the work still kept"
+    );
+    assert!(stalled.landed.as_deref().is_some_and(Landed::failed));
+    assert!(next.landed.as_deref().is_some_and(|l| !l.failed()));
+    assert_eq!(counted(STALL_HELD_CODE), held, "no held stall");
+    in_caches.store(true, Ordering::SeqCst);
+    in_pages.store(true, Ordering::SeqCst);
+}
+
+/// Past `UNHELD_MOST` kept at once, kept work that writes nothing lent is held as any other
+/// (`reims_vgpu_video::core::device_wait`), so that a stalled landing's hold, and the death past
+/// its bound, apply to it as before ([`hold_while_kept`]); within the cap the hold returns at
+/// once.
+#[cfg(unix)]
+#[test]
+fn past_the_unheld_cap_a_stalled_landing_holds_and_ends_the_process() {
+    use reims_vgpu_video::core::device_wait::UNHELD_MOST;
+    use reims_vgpu_vulkan::core::testkit::capture::catch_death;
+    let runtime = StdRuntime::shared();
+    let lingering = Lingering::process(&runtime);
+    let error: BackendError = "the hardware's decode ran past its deadline".into();
+    let within = Duration::from_millis(300);
+    let mut flags = Vec::new();
+    for n in 0..=UNHELD_MOST {
+        let since = KeptMark::here();
+        let done = Arc::new(AtomicBool::new(false));
+        lingering.keep(
+            "a test's stalled decode",
+            Box::new(Unlent(Arc::clone(&done))),
+        );
+        flags.push(done);
+        let hold = || hold_while_kept(&*runtime, since, within, IN_CACHES, &error);
+        if n < UNHELD_MOST {
+            assert_eq!(catch_death(hold), Ok(()), "within the cap: nothing held");
+        } else {
+            assert_eq!(catch_death(hold), Err(decode_fault("").site()), "past it");
+        }
+    }
+    for done in &flags {
         done.store(true, Ordering::SeqCst);
     }
 }
@@ -1459,7 +1600,7 @@ fn a_session_whose_copies_end_in_errors_logs_once_counts_each_and_keeps_nothing(
 fn values_are_signalled_in_decode_order_once_landed() {
     let p = FakePlatform::new();
     let log = Log::default();
-    let (go, gate) = mpsc::channel();
+    let (key, gate) = gate();
     let answers = vec![
         Ok(Some(Picture::Gated(1, Arc::clone(&log), gate))),
         Ok(None),
@@ -1471,9 +1612,9 @@ fn values_are_signalled_in_decode_order_once_landed() {
         let d = decode(&bitstream, &[], planes(&pages, &pages, 96));
         assert_eq!(s.decode(&d).unwrap().value, value);
     }
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(key.reached(), "the first picture never reached its gate");
     assert_eq!(event_of(&s).signaled_value(), 0);
-    go.send(()).unwrap();
+    key.open();
     assert!(event_of(&s).wait_until_signaled_value(3, 10_000));
     assert_eq!(s.counts.lock().skipped, 1);
     assert_eq!(s.counts.lock().landed, [2, 0, 0, 0, 0, 0]);
@@ -1555,7 +1696,7 @@ fn a_session_says_its_first_picture_that_does_not_decode_alone() {
 fn a_decode_past_the_decoder_s_spare_pictures_waits_for_the_oldest_to_land() {
     let p = FakePlatform::new();
     let log = Log::default();
-    let (go, gate) = mpsc::channel();
+    let (key, gate) = gate();
     let answers = vec![Ok(Some(Picture::Gated(1, Arc::clone(&log), gate)))];
     let s = session_sparing(&p, answers, &log, 2);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
@@ -1568,7 +1709,7 @@ fn a_decode_past_the_decoder_s_spare_pictures_waits_for_the_oldest_to_land() {
     std::thread::scope(|scope| {
         scope.spawn(|| done.send(s.decode(&d()).unwrap().value).unwrap());
         assert!(decoded.recv_timeout(Duration::from_millis(100)).is_err());
-        go.send(()).unwrap();
+        key.open();
         assert_eq!(decoded.recv_timeout(Duration::from_secs(10)).unwrap(), 3);
     });
     assert!(event_of(&s).wait_until_signaled_value(3, 10_000));
@@ -1858,7 +1999,7 @@ fn a_session_times_the_cpu_s_copies() {
 fn an_end_waits_for_the_last_picture() {
     let p = FakePlatform::new();
     let log = Log::default();
-    let (go, gate) = mpsc::channel();
+    let (key, gate) = gate();
     let s = session(
         &p,
         vec![Ok(Some(Picture::Gated(5, Arc::clone(&log), gate)))],
@@ -1872,15 +2013,26 @@ fn an_end_waits_for_the_last_picture() {
             .value,
         1
     );
-    let opener = std::thread::Builder::new()
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            go.send(()).unwrap();
-        })
-        .unwrap();
-    drop(s);
+    // The gate opens once the end waits for the last picture's signal: this thread parks on the
+    // world's clock in that wait, which its device's other waits share.
+    let clock = p.clock();
+    let ender = std::thread::current().id();
+    let parked = clock.parked(ender);
+    let ended = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let real = Duration::from_secs(10);
+            clock.wait_for_parked(ender, parked + 1, real, || ended.load(Ordering::SeqCst));
+            key.open();
+        });
+        drop(s);
+        ended.store(true, Ordering::SeqCst);
+    });
+    assert!(
+        clock.parked(ender) > parked,
+        "the end never waited for the last picture"
+    );
     assert!(holds(&bytes(&pages), 0, 64, 96, 5));
-    opener.join().unwrap();
 }
 
 /// An output plane past its buffer, or in pages with no host bytes, faults the decode before
@@ -1962,7 +2114,6 @@ fn a_staged_plane_copies_whole_or_by_rows() {
         pages: None,
         cache: None,
         image: None,
-        #[cfg(unix)]
         surface: None,
         #[cfg(windows)]
         drawn: None,
@@ -2275,7 +2426,6 @@ fn a_short_picture_the_hardware_writes_in_a_cache_has_the_plane_cleared_first() 
 /// A picture short of its planes in their cache's surface that the hardware writes there has
 /// each plane's image cleared first by its clear pass, a render pass of the image alone, on the
 /// session's queue, waited for; the cache's buffer takes no fill.
-#[cfg(unix)]
 #[test]
 fn a_short_picture_in_a_cache_s_surface_has_its_images_cleared_first() {
     use reims_vgpu_vulkan::core::platform::resource::{
@@ -2347,7 +2497,6 @@ fn a_short_picture_in_a_cache_s_surface_has_its_images_cleared_first() {
 /// their fills as met (`SurfaceTarget::zeros`), has each plane's image cleared by its clear pass
 /// on the session's queue before its value is signalled, as the fill would have left them; where
 /// the decode took none, its planes are left as they were.
-#[cfg(unix)]
 #[test]
 fn a_picture_that_fails_to_land_in_planes_owed_zeros_has_them_cleared() {
     use reims_vgpu_vulkan::core::platform::resource::{
@@ -2490,6 +2639,9 @@ fn each_staging_end_and_held_stall_is_counted_and_logged_once_a_kind() {
 
     use crate::platform::counted;
     let runtime = StdRuntime::shared();
+    // The hold's clock, its waits counted.
+    let hold = Counted::new(StdRuntime);
+    let holder = std::thread::current().id();
     let lines = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&lines);
     assert!(logging::set_hook(
@@ -2506,18 +2658,25 @@ fn each_staging_end_and_held_stall_is_counted_and_logged_once_a_kind() {
         staging_ended("out of", "its wait returned unfinished");
     }
     for error in errors.iter().chain(&errors) {
-        // A stalled write, kept until the device is done with it a moment into the hold.
+        // A stalled write, kept until the device is done with it once the hold waits for it.
         let since = KeptMark::here();
         let done = Arc::new(AtomicBool::new(false));
         let kept = Box::new(Stuck(Arc::clone(&done)));
         Lingering::process(&runtime).keep("a test's stalled write", kept);
+        let (looks, returned) = (hold.looks(holder), AtomicBool::new(false));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
+                let real = Duration::from_secs(10);
+                hold.wait_for_looks(holder, looks + 1, real, || returned.load(Ordering::SeqCst));
                 done.store(true, Ordering::SeqCst);
             });
-            hold_stalled_landing(&*runtime, since, error, "a test's session");
+            hold_stalled_landing(&hold, since, error, "a test's session");
+            returned.store(true, Ordering::SeqCst);
         });
+        assert!(
+            hold.looks(holder) > looks,
+            "the hold never waited for the device"
+        );
     }
     logging::clear_hook();
     let after = [STAGING_ENDED_CODE, STALL_HELD_CODE].map(counted);

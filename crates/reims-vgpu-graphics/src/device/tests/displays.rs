@@ -3,6 +3,7 @@
 //! mode, events, cursor, panel, presents and colour, and the reset.
 
 use super::*;
+use crate::display::scanout_room;
 
 /// 64 MiB, each display's room on a device of two.
 const ROOM_OF_TWO: u64 = 64 << 20;
@@ -387,7 +388,7 @@ fn each_display_s_mode_count_is_the_records_that_follow_it() {
             let listed = listed(&rig.event().unwrap(), scaled);
             assert_eq!(listed.len(), count, "{count} displays");
             for (i, (id, scale, modes)) in listed.into_iter().enumerate() {
-                let offered = crate::display::offered_modes(screens[i], count as u32);
+                let offered = crate::display::offered_modes(screens[i], &[], count as u32, scaled);
                 assert_eq!(id, i as u32);
                 assert_eq!(scale, if scaled { screens[i].scale_120ths } else { 0 });
                 let want: Vec<[u32; 3]> = (offered.iter())

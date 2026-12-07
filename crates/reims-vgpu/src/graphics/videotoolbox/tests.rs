@@ -30,7 +30,7 @@ use reims_vgpu_video::codec::h264::nal::LengthPrefixed;
 use reims_vgpu_video::codec::hevc::hvcc;
 use reims_vgpu_video::core::runtime::StdRuntime;
 use reims_vgpu_video::paravirt::encoder::TICKS_PER_SECOND;
-use reims_vgpu_video::paravirt::{EncoderConfig, SourceFrame};
+use reims_vgpu_video::paravirt::{Decoded, EncoderConfig, LandedBy, SourceFrame};
 use reims_vgpu_video::videotoolbox as vt;
 
 use super::super::decode::GuestSource;
@@ -410,8 +410,8 @@ fn each_frame_copied_by_the_cpu_is_counted_and_logged_once_a_kind() {
 
 /// A session's make that VideoToolbox refuses (-12906, -12910, -12911) is a stream the arm does
 /// not take; a picture's decode answers as the host's VideoToolbox did, which the guest's then
-/// answers: -12909 bad data, -12910 a format it does not take, and -12911, as any other status,
-/// a malfunction.
+/// answers: -12909 bad data, -17694 a missing reference (the guest's frame dropped), -12910 a
+/// format it does not take, and -12911, as any other status, a malfunction.
 #[test]
 fn a_make_and_a_decode_take_videotoolboxs_statuses_each_its_own_way() {
     use reims_vgpu_video::core::backend::BackendError;
@@ -422,6 +422,7 @@ fn a_make_and_a_decode_take_videotoolboxs_statuses_each_its_own_way() {
         BackendError::Unsupported(_) => "unsupported",
         BackendError::Malfunction(_) => "malfunction",
         BackendError::SkippedLeadingPicture(_) => "skipped",
+        BackendError::MissingReference(_) => "missing reference",
     };
     let error = |status| VtError {
         call: "a call",
@@ -429,6 +430,7 @@ fn a_make_and_a_decode_take_videotoolboxs_statuses_each_its_own_way() {
     };
     for (status, make, decode) in [
         (-12909, "bad data", "bad data"),
+        (-17694, "malfunction", "missing reference"),
         (-12906, "unsupported", "malfunction"),
         (-12910, "unsupported", "unsupported"),
         (-12911, "unsupported", "malfunction"),
@@ -762,7 +764,8 @@ fn a_stream_lands_in_the_lent_surfaces_pages_as_videotoolbox_reads_it() {
                 memory.pages.fill(UNTOUCHED);
                 let sets: &[u8] = if n == 0 { &sets } else { &[] };
                 let landed = guest.decode(sets, &annex_b(units), &output);
-                assert_eq!(landed, Ok(true), "{what}: picture {n}");
+                let by = if by_gpu { LandedBy::Gpu } else { LandedBy::Cpu };
+                assert_eq!(landed, Ok(Decoded::Landed(by)), "{what}: picture {n}");
                 let mut expected = vec![UNTOUCHED; len];
                 for (&(offset, pitch, _), rows) in laid.iter().zip(want) {
                     for (y, row) in rows.iter().enumerate() {
@@ -892,7 +895,7 @@ fn a_session_not_made_is_made_at_the_next_picture_from_the_kept_sets() {
     };
     assert_eq!(
         land(&mut guest, b"420v", &sets),
-        Ok(true),
+        Ok(Decoded::Landed(LandedBy::Cpu)),
         "the first picture"
     );
     guest.fail_makes = 1;
@@ -902,7 +905,7 @@ fn a_session_not_made_is_made_at_the_next_picture_from_the_kept_sets() {
     );
     assert_eq!(
         land(&mut guest, b"420f", &[]),
-        Ok(true),
+        Ok(Decoded::Landed(LandedBy::Cpu)),
         "the next picture, its session made from the kept sets"
     );
 }
@@ -1021,7 +1024,11 @@ fn a_picture_whose_copy_fails_once_committed_fails_with_no_copy_of_the_cpus() {
     assert_eq!(count(GPU_COPIED), 0);
 
     let landed = guest.decode(&[], &annex_b(&aus[1]), &output);
-    assert_eq!(landed, Ok(true), "the next picture");
+    assert_eq!(
+        landed,
+        Ok(Decoded::Landed(LandedBy::Gpu)),
+        "the next picture"
+    );
     assert_eq!(platform.call_log().count("commit"), 2);
     assert_eq!(count(GPU_COPIED), 1, "copied by the GPU");
     assert_eq!(count(CPU_COPIED), 0);

@@ -59,10 +59,10 @@ struct Array {
 /// `union wl_argument`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-union Argument {
-    u: u32,
-    s: *const c_char,
-    o: *mut c_void,
+pub(super) union Argument {
+    pub(super) u: u32,
+    pub(super) s: *const c_char,
+    pub(super) o: *mut c_void,
 }
 
 /// A table of the protocol's own, which libwayland-client reads only: shared between threads as
@@ -312,9 +312,9 @@ struct Gathered {
 
 /// `wl_registry_listener`.
 #[repr(C)]
-struct RegistryListener {
-    global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
-    global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+pub(super) struct RegistryListener {
+    pub(super) global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+    pub(super) global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
 }
 
 /// `zwp_linux_dmabuf_feedback_v1_listener`.
@@ -347,7 +347,12 @@ unsafe extern "C" fn global(
 }
 
 /// A global gone: nothing to do.
-unsafe extern "C" fn global_remove(_data: *mut c_void, _registry: *mut c_void, _name: u32) {}
+pub(super) unsafe extern "C" fn global_remove(
+    _data: *mut c_void,
+    _registry: *mut c_void,
+    _name: u32,
+) {
+}
 
 /// The feedback is complete.
 unsafe extern "C" fn feedback_done(data: *mut c_void, _feedback: *mut c_void) {
@@ -435,8 +440,40 @@ pub(crate) unsafe fn main_device_of(window: *mut SDL_Window) -> Option<(u32, u32
     if display.is_null() || surface.is_null() {
         return None;
     }
-    // SAFETY: SDL's live display and surface, with an event queue and proxies of this call's own,
-    // each destroyed before it returns; the listeners' data outlives every dispatch of the queue.
+    // SAFETY: SDL's live display and its window's surface.
+    unsafe { read_main_device(client, display, surface) }
+}
+
+/// The main device of the dma-buf feedback of `surface`, a `wl_surface` of `display`, as its DRM
+/// node's major and minor numbers (the module doc); `None` where there is none to read. Read
+/// through an event queue and proxies of this call's own, so a connection SDL or another user
+/// reads from sees none of its events.
+///
+/// # Safety
+///
+/// `display` is a live connection, and `surface` a live `wl_surface` of it.
+pub(super) unsafe fn main_device_of_surface(
+    display: *mut c_void,
+    surface: *mut c_void,
+) -> Option<(u32, u32)> {
+    let client = client()?;
+    // SAFETY: the caller's.
+    unsafe { read_main_device(client, display, surface) }
+}
+
+/// [`main_device_of_surface`] with libwayland-client's calls looked up.
+///
+/// # Safety
+///
+/// As [`main_device_of_surface`]'s.
+unsafe fn read_main_device(
+    client: &Client,
+    display: *mut c_void,
+    surface: *mut c_void,
+) -> Option<(u32, u32)> {
+    // SAFETY: the caller's live display and surface, with an event queue and proxies of this
+    // call's own, each destroyed before it returns; the listeners' data outlives every dispatch
+    // of the queue.
     unsafe {
         let queue = (client.create_queue)(display);
         if queue.is_null() {

@@ -79,6 +79,12 @@ pub const RVG_GRAPHICS_ALLOCATIONS_OFFSET: u64 = 0x40_0000;
 /// rvg_graphics_device_doorbell_write and whose reads it answers 0 itself.
 pub const RVG_GRAPHICS_PCI_BAR_DOORBELLS: u32 = 4;
 
+/// The BAR of the scanouts of displays 1 and up (rvg_graphics_device_scanouts), on a device whose
+/// displays have a connected state (RvgGraphicsDeviceConfig's `connected_displays`) and on no
+/// other: 32-bit and prefetchable, over the scanouts' memory, which the guest maps write-back,
+/// and which the host maps into the BAR only while rvg_graphics_device_scanouts_open answers 1.
+pub const RVG_GRAPHICS_PCI_BAR_SCANOUTS: u32 = 5;
+
 /// The size of BAR 4: RVG_GRAPHICS_DOORBELL_PAGES pages of RVG_GRAPHICS_DOORBELL_PAGE_SIZE bytes.
 pub const RVG_GRAPHICS_DOORBELLS_SIZE: u32 = 0x40_0000;
 
@@ -107,6 +113,7 @@ const _: () = {
     assert!(RVG_GRAPHICS_DOORBELL_ROUTES == reims_vgpu_graphics::device::MAX_DOORBELL_ROUTES);
     assert!(RVG_GRAPHICS_ALLOCATIONS_OFFSET == wire::RGFX_ALLOCATIONS_OFFSET);
     assert!(RVG_GRAPHICS_PCI_BAR_DOORBELLS == wire::RGFX_PCI_BAR_DOORBELLS);
+    assert!(RVG_GRAPHICS_PCI_BAR_SCANOUTS == wire::RGFX_PCI_BAR_SCANOUTS);
     assert!(RVG_GRAPHICS_DOORBELLS_SIZE == wire::RGFX_DOORBELLS_SIZE);
     assert!(RVG_GRAPHICS_DOORBELL_PAGE_SIZE == wire::RGFX_DOORBELL_PAGE_SIZE);
     assert!(RVG_GRAPHICS_DOORBELL_PAGES == wire::RGFX_DOORBELL_PAGES);
@@ -453,6 +460,21 @@ pub struct RvgGraphicsDeviceConfig {
     /// is those two for every display, as a host built before this field, whose `struct_size`
     /// ends before it, has. Unread where `window` is given.
     pub headless_modes: *const RvgDisplayCoord,
+    /// Which displays are plugged in at the start, display i where bit i is set, on a device whose
+    /// displays the host plugs in and out while it runs (rvg_graphics_device_set_display_connected),
+    /// an x86-64 guest's of two displays or more. 0 is no connected state: every display plugged
+    /// in from the device's start to its end, as a host built before this field, whose
+    /// `struct_size` ends before it, has. With one, the device offers the guest the wire's
+    /// DISPLAY_CONNECT; display 0 keeps its scanout room, and displays 1 and up scan out in BAR 5
+    /// (RVG_GRAPHICS_PCI_BAR_SCANOUTS, rvg_graphics_device_scanouts), each in a room of its own,
+    /// whichever displays are plugged in. Each display offers the largest mode of its window's ratio
+    /// its room holds, and a window opens only for a display plugged in: display 0's at the
+    /// creation, the others' once the guest has taken DISPLAY_CONNECT (the write that takes it
+    /// opens them before it returns), so a guest whose driver never takes it shows display 0's
+    /// window alone. Refused
+    /// (RVG_ERR_INVALID_ARGUMENT): a mask without bit 0 (display 0 is always plugged in), with a bit
+    /// at or past `display_count`, on a device of one display, or for an arm64 guest.
+    pub connected_displays: u32,
 }
 
 // SAFETY: repr(C), a u32 first; pointers and u32s.
@@ -689,6 +711,7 @@ unsafe fn create(
         pool_host_memory,
         headless_mode: Some((c.headless_mode_width, c.headless_mode_height)),
         headless_modes,
+        connected_displays: (c.connected_displays != 0).then_some(c.connected_displays),
     };
     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
         Ok(d) => {
@@ -815,9 +838,9 @@ pub unsafe extern "C" fn rvg_graphics_device_pool_range(
     })
 }
 
-/// The body of the pool's functions inside their `ffi::export`: `call` on the device, its answer
-/// as a status; RVG_ERR_INVALID_ARGUMENT for a NULL `device`, as for every function that answers
-/// a status.
+/// The body of the pool's functions, and of rvg_graphics_device_set_display_connected, inside
+/// their `ffi::export`: `call` on the device, its answer as a status; RVG_ERR_INVALID_ARGUMENT for
+/// a NULL `device`, as for every function that answers a status.
 ///
 /// # Safety
 /// `device` is NULL or a live graphics device handle.
@@ -934,6 +957,91 @@ pub unsafe extern "C" fn rvg_graphics_device_region(
         // SAFETY: the caller's contract.
         unsafe { handle::write_out(size, d.device.region_size()) };
         d.device.region_base().cast()
+    })
+}
+
+/// The device's scanouts, those of displays 1 and up on a device whose displays have a connected
+/// state (RvgGraphicsDeviceConfig's `connected_displays`): their first byte, page-aligned, right
+/// past the region's last (rvg_graphics_device_region), and, through `size` where it is not NULL,
+/// their size, 256 MiB; NULL and 0 for a device without a connected state. The host gives the
+/// device BAR 5 (RVG_GRAPHICS_PCI_BAR_SCANOUTS) of that size at its creation, and maps this
+/// memory into it only while rvg_graphics_device_scanouts_open answers 1. It is memory of the
+/// host's process, as the region's is (on Linux in the region's memfd, past BAR 2's bytes; on
+/// Windows reserved, and committed at the guest's first take of DISPLAY_CONNECT, which the
+/// device refuses where the commit fails), zeroed, and mapped while the device lives. Calls back:
+/// never.
+///
+/// # Safety
+/// `device` is a live graphics device handle; `size` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_scanouts(
+    device: *const RvgGraphicsDevice,
+    size: *mut u64,
+) -> *mut c_void {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(device, "rvg_graphics_device_scanouts") };
+        let (base, length) = d.device.scanouts().unwrap_or((std::ptr::null_mut(), 0));
+        // SAFETY: the caller's contract.
+        unsafe { handle::write_out(size, length) };
+        base.cast()
+    })
+}
+
+/// 1 while the guest may reach the scanouts (rvg_graphics_device_scanouts), else 0: from the
+/// moment the guest's write to the wire's DRIVER_FEATURES_EXT that takes DISPLAY_CONNECT returns
+/// from rvg_graphics_device_mmio_write_taking, until its write without the bit, a STATUS write
+/// of 0 or rvg_graphics_device_reset returns; always 0 for a device without a connected state.
+/// The host reads it after each of those calls and maps the scanouts into BAR 5 while it answers
+/// 1, before the guest's write that opened them retires, so the guest never reaches BAR 5
+/// unmapped once it took the bit. Once open, the scanouts' memory stays committed until the
+/// device's release, whatever this answers, so the host may unmap BAR 5 after the call that
+/// closed them returns. On any thread, the vCPU's included. Calls back: never.
+///
+/// # Safety
+/// `device` is a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_scanouts_open(
+    device: *const RvgGraphicsDevice,
+) -> u32 {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(device, "rvg_graphics_device_scanouts_open") };
+        u32::from(d.device.scanouts_open())
+    })
+}
+
+/// Plugs display `display` in (`connected` 1) or out (0), on a device whose displays have a
+/// connected state (RvgGraphicsDeviceConfig's `connected_displays`). A guest whose driver took the
+/// wire's DISPLAY_CONNECT is told at the display's next refresh (DISPLAY_CHANGED), and asks for the
+/// displays again. Where the device has windows, a plug opens the display's window as the
+/// device's creation opens one, and an unplug closes it without asking anything, as the release
+/// does; the display offers the mode it last offered while it is unplugged, and its reads go on
+/// (rvg_graphics_device_read_display_at). A plug of a display plugged in, or an unplug of one
+/// unplugged, does nothing. QEMU calls it for its device's `connected` property. Refused
+/// (RVG_ERR_INVALID_ARGUMENT): a device without a connected state, a display at or past the
+/// device's count, an unplug of display 0, a `connected` other than 0 or 1, and a plug while
+/// the guest has not taken DISPLAY_CONNECT (rvg_graphics_device_scanouts_open answers 0): its
+/// driver has not started, or does not take display changes, and would not see the display,
+/// so no window opens. On any thread, the host's lock held or not: waits for nothing (the
+/// window opens and closes on the windows' own thread). Calls back: never.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_set_display_connected(
+    device: *mut RvgGraphicsDevice,
+    display: u32,
+    connected: u32,
+) -> RvgStatus {
+    ffi::export(|| {
+        let connected = match connected {
+            0 => false,
+            1 => true,
+            _ => return RVG_ERR_INVALID_ARGUMENT,
+        };
+        // SAFETY: the caller's contract.
+        unsafe { pool_call(device, |d| d.set_display_connected(display, connected)) }
     })
 }
 
@@ -1119,6 +1227,27 @@ pub unsafe extern "C" fn rvg_graphics_device_reset(device: *mut RvgGraphicsDevic
     })
 }
 
+/// Asks the guest to shut down: 1 where the guest's driver took the wire's STOP_REQUEST since the
+/// device's last reset, which the x86-64 kext does, and the device then posts the request to the
+/// guest once, at display 0's next refresh after the driver's start; 0, with nothing posted, where
+/// it did not (the option ROM, a kext built before the bit, the arm64e kext). The guest's kext
+/// then has a launchd job of the guest's run macOS's own `/sbin/shutdown -h now`, where the
+/// guest's system has loaded that job (docs/graphics-kext/design.md, "The stop request"). A reset
+/// before the post drops the request, so none reaches the guest's next boot. QEMU calls it for its
+/// device's `x-stop-request` property. On any thread, the host's lock held or not: waits for
+/// nothing. Calls back: never.
+///
+/// # Safety
+/// `device` is a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_request_stop(device: *mut RvgGraphicsDevice) -> u32 {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(device, "rvg_graphics_device_request_stop") };
+        u32::from(d.device.request_stop())
+    })
+}
+
 /// What the device's display shows now, read back into `dst`: the guest's scanout, or the
 /// IOSurface its display pipe presents, through the display's colour, drawn as the device's
 /// window draws it into a drawable of the display's mode, the size the guest is told (the
@@ -1258,17 +1387,54 @@ pub unsafe extern "C" fn rvg_graphics_device_cursor_position_at(
     })
 }
 
-/// Quiesces the graphics device prior to VM RAM & state snapshotting: pauses VBLANK/rings,
-/// drains pending compiles/workers, flushes dirty device-cached IOSurfaces back to Guest RAM,
-/// and waits for GPU idle.
+/// Whether a save asked now ([`rvg_graphics_device_snapshot_save`]) would pass the refusals
+/// the guest's state answers, without stopping the device: for a host to refuse a save before it
+/// stops anything, as QEMU's migration notifier does at a migration's setup. An early answer, not
+/// the authority: the guest may make an object after it, and the save asks every refusal again.
+/// RVG_OK, or RVG_ERR_HOST_RESOURCES, with the save's error line, while the guest holds any GPU
+/// object or registered IOSurface pages; where a display after display 0 is plugged in, or was
+/// plugged in while the guest held BAR 5; and where a pool piece or Private block has no capture
+/// of its block. On any thread. Waits only for the locks of the state it reads. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_snapshot_check(
+    device: *const RvgGraphicsDevice,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        match d.device.snapshot_check() {
+            Ok(()) => RVG_OK,
+            Err(e) => status(e),
+        }
+    })
+}
+
+/// Stops the device for a save of the VM. Its threads take no more of the guest's work and its
+/// displays raise no VBLANK; what the guest has published by then is taken and carried out,
+/// on the calling thread and the device's, so the call may call `raise_interrupt` on the
+/// calling thread for an answer it posts there. It then waits for the device's work under way
+/// (5 s at most), the guest's Shared pool's takes (5 s at most), its compiles and workers, and
+/// the GPU's work, and writes the surface caches the GPU holds back into the guest's memory. The
+/// device stays stopped until [`rvg_graphics_device_unquiesce`]. Refusals:
+/// RVG_ERR_HOST_RESOURCES, the device left running if it was, where the device's work under way
+/// has not ended after 5 s (a callback of the device's may wait for a lock the host holds around
+/// this call, as QEMU's `route_doorbell` waits for the BQL), or the pool's takes are still busy
+/// after 5 s.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_quiesce(device: *mut RvgGraphicsDevice) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        let d = unsafe { live(device, "rvg_graphics_device_quiesce") };
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
         match d.device.quiesce() {
             Ok(()) => RVG_OK,
             Err(e) => status(e),
@@ -1276,27 +1442,45 @@ pub unsafe extern "C" fn rvg_graphics_device_quiesce(device: *mut RvgGraphicsDev
     })
 }
 
-/// Resumes VBLANK and ring threads after a snapshot finishes or fails.
+/// Lets a device stopped by [`rvg_graphics_device_quiesce`] or by a load run again: its threads
+/// take the guest's work and its displays raise VBLANK again. RVG_OK, or RVG_ERR_INVALID_ARGUMENT
+/// for a NULL device. On any thread. Waits for nothing. Calls back: never.
 ///
 /// # Safety
-/// `device` is a live graphics device handle.
+/// `device` is NULL or a live graphics device handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_unquiesce(
     device: *mut RvgGraphicsDevice,
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        let d = unsafe { live(device, "rvg_graphics_device_unquiesce") };
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
         d.device.unquiesce();
         RVG_OK
     })
 }
 
-/// Serializes the full graphics device state into a heap-allocated buffer owned by the caller
-/// and released with [`rvg_graphics_snapshot_free`].
+/// Writes the device's state into a buffer the caller frees with
+/// [`rvg_graphics_snapshot_free`]: its registers, rings, displays and queues, the guest's
+/// Shared pool's pieces and Private blocks with their bytes, and the values of the GPU's that a
+/// load sets again. It stops the device as [`rvg_graphics_device_quiesce`] does, with its
+/// waits and `raise_interrupt`s, then waits for the Private blocks' takes (5 s at most), and
+/// leaves the device stopped or running as it found it. Refusals:
+/// RVG_ERR_INVALID_ARGUMENT for a NULL `out_data` or `out_len`; RVG_ERR_HOST_RESOURCES while
+/// the guest holds any GPU object or registered IOSurface pages, none of which a snapshot
+/// carries; where a display after display 0 is plugged in, or was plugged in while the guest
+/// held BAR 5, since a snapshot carries neither the displays' connected state nor BAR 5's
+/// scanouts; where a pool piece or Private block has no capture of its block, which a load
+/// could not take again at its GPU address; where the device's work under way has not ended, or
+/// the pool's or the Private blocks' takes are still busy, after 5 s; and where a read of the
+/// GPU's values fails. [`rvg_graphics_device_snapshot_check`] gives the refusals of the guest's
+/// state without stopping the device.
 ///
 /// # Safety
-/// `device` is a live graphics device handle; `out_data` and `out_len` are valid non-null pointers.
+/// `device` is NULL or a live graphics device handle; `out_data` and `out_len` are valid non-null
+/// pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_snapshot_save(
     device: *mut RvgGraphicsDevice,
@@ -1308,7 +1492,9 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_save(
             return RVG_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: the caller's contract.
-        let d = unsafe { live(device, "rvg_graphics_device_snapshot_save") };
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
         match d.device.snapshot_save() {
             Ok(bytes) => {
                 let mut boxed = bytes.into_boxed_slice();
@@ -1327,7 +1513,8 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_save(
     })
 }
 
-/// Frees a snapshot buffer returned by [`rvg_graphics_device_snapshot_save`].
+/// Frees a buffer [`rvg_graphics_device_snapshot_save`] returned; NULL frees nothing. On any
+/// thread. Waits for nothing. Calls back: never.
 ///
 /// # Safety
 /// `data` and `len` must come from a single [`rvg_graphics_device_snapshot_save`] call and not
@@ -1344,11 +1531,19 @@ pub unsafe extern "C" fn rvg_graphics_snapshot_free(data: *mut u8, len: usize) {
     })
 }
 
-/// Restores the full graphics device state from a snapshot buffer produced by
-/// [`rvg_graphics_device_snapshot_save`].
+/// Loads a snapshot [`rvg_graphics_device_snapshot_save`] wrote into a device made for it in a
+/// new process, before the guest runs: the device's state, the Shared pool's pieces and the
+/// Private blocks, each block taken again at its GPU address and given its bytes. It calls
+/// `pool_add` on the calling thread for each pool piece, at its guest address, and waits for
+/// the GPU's work. A load that succeeds leaves the device running. Bytes that are not a
+/// snapshot are refused with the device as it was, and any later refusal leaves it stopped.
+/// Refusals: RVG_ERR_INVALID_ARGUMENT for NULL `data` with a length, bytes that are not a
+/// snapshot or not one of this device's form, and a pool piece with no capture of its block;
+/// RVG_ERR_HOST_RESOURCES where the device has no pool and the snapshot has pieces, or a block,
+/// object or shown surface cannot be made again.
 ///
 /// # Safety
-/// `device` is a live graphics device handle; `data` points to `len` readable bytes.
+/// `device` is NULL or a live graphics device handle; `data` points to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
     device: *mut RvgGraphicsDevice,
@@ -1360,7 +1555,9 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
             return RVG_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: the caller's contract.
-        let d = unsafe { live(device, "rvg_graphics_device_snapshot_load") };
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
         let slice = if len == 0 {
             &[]
         } else {

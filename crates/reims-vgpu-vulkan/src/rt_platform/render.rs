@@ -1,6 +1,7 @@
-//! The rt platform's render encoders ([`RtRenderEncoder`]): rt's, one dynamic rendering of the
-//! pass its descriptor keeps (`super::descriptor`), begun as the encoder is made, into which each
-//! draw records at once.
+//! The rt platform's render encoders ([`RtRenderEncoder`]): rt's, one rendering of the pass its
+//! descriptor keeps (`super::descriptor`), begun as the encoder is made, into which each draw
+//! records at once: a dynamic rendering, or, on a device without the attachment feedback loop, a
+//! render pass object's.
 //!
 //! - **Each command is rt's call.** A list (`set*Buffers:offsets:withRange:`,
 //!   `set*Textures:withRange:`, `set*SamplerStates:withRange:` and its form with LOD clamps) is one
@@ -246,7 +247,8 @@ impl RtRenderEncoder {
     /// Notes `texture` bound to slot `slot` of stage `stage` (0 vertex, 1 fragment) for the boot
     /// diagnostics, and as a tiled texture's use (`super::tiled`).
     fn bound(&self, seen: &mut Seen, stage: usize, slot: u32, texture: Option<&RtObj<RtTexture>>) {
-        seen.bound.set(stage, slot, texture);
+        let made = texture.map(|t| t.made());
+        seen.bound.set(stage, slot, made, &self.targets);
         if let Some(t) = texture {
             self.kept.used(t, Use::Sampled);
         }
@@ -311,6 +313,33 @@ impl RtRenderEncoder {
             }
         }
         functions
+    }
+
+    /// What the count of a refusal of `cmd`, which `stopped` stopped, names, read under the
+    /// encoder's hold with what it set, `seen`: the command's selector and the functions
+    /// ([`Self::refusal_functions`]), the first line of each kind of rt's refusals of a draw or of
+    /// an execution of an indirect command buffer written. Read only where a command is refused:
+    /// a command rt records pays for none of it.
+    #[cold]
+    fn refusal(
+        &self,
+        seen: &Seen,
+        cmd: &RenderCmd<'_, RtPlatform>,
+        stopped: &Stop,
+    ) -> (&'static str, Named) {
+        let sel = cmd.selector();
+        let (draw, primitive) = (draws(cmd), drawn_primitive(cmd));
+        let functions =
+            self.refusal_functions(seen, sel, stopped, draw, primitive, set_viewports(cmd));
+        if let (Stop::Rt(error), Some(what)) = (stopped, execution(cmd))
+            && matches!(
+                error,
+                rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers { .. })
+            )
+        {
+            super::unbuilt::refusal_detail(sel, error, Some(&what));
+        }
+        (sel, functions)
     }
 
     /// Encodes `cmd` but `endEncoding`, which the caller ends.
@@ -1442,7 +1471,7 @@ impl RtObj<RtRenderEncoder> {
             };
             drop(open);
             drop(held);
-            naming_functions(functions, || report(sel, Some(stop)));
+            naming_functions(functions, || report(sel, stop));
             if bind {
                 pending_draw = true;
             } else {
@@ -1461,33 +1490,15 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
         let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
         let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
             let _ = on;
-            let sel = cmd.selector();
             let ending = matches!(cmd, RenderCmd::EndEncoding);
             note_copies(self.kept.copies(), &cmd);
-            let primitive = drawn_primitive(&cmd);
-            let execution = execution(&cmd);
-            let draw = draws(&cmd);
-            let viewports = set_viewports(&cmd);
             let held = self.open.lock();
             let mut open = held.borrow_mut();
             if let Some(names) = open.naming.names() {
                 note_names(names, &cmd);
             }
-            let stopped = self.command(&mut open, cmd).err();
-            let functions = stopped.as_ref().map_or_else(Vec::new, |stop| {
-                self.refusal_functions(&open.seen, sel, stop, draw, primitive, viewports)
-            });
-            let icb_gap = |error: &rt::Error| {
-                matches!(
-                    error,
-                    rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers { .. })
-                )
-            };
-            if let (Some(Stop::Rt(error)), Some(what)) = (&stopped, &execution)
-                && icb_gap(error)
-            {
-                super::unbuilt::refusal_detail(sel, error, Some(what));
-            }
+            let refused = (self.command(&mut open, cmd).err())
+                .map(|stop| (self.refusal(&open.seen, &cmd, &stop), stop));
             if ending && let Some(e) = open.rt.take() {
                 e.end_encoding();
                 self.mark.end();
@@ -1495,12 +1506,11 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
             }
             drop(open);
             drop(held);
-            let encoded = match stopped {
-                None => Encoded::RECORDED,
-                Some(_) => Encoded::REFUSED,
+            let Some(((sel, functions), stop)) = refused else {
+                return Ok(Encoded::RECORDED);
             };
-            naming_functions(functions, || report(sel, stopped));
-            Ok(encoded)
+            naming_functions(functions, || report(sel, stop));
+            Ok(Encoded::REFUSED)
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
@@ -1610,10 +1620,10 @@ mod tests {
             const { RefCell::new(None) };
     }
 
-    pub(super) fn report(sel: &'static str, stop: Option<Stop>) {
+    pub(super) fn report(sel: &'static str, stop: Stop) {
         DRAW_REFUSALS.with_borrow_mut(|seen| {
-            if let (Some(seen), Some(stop)) = (seen, &stop) {
-                let why = match stop {
+            if let Some(seen) = seen {
+                let why = match &stop {
                     Stop::Metal(why) => (*why).to_owned(),
                     Stop::Rt(error) => error.to_string(),
                     Stop::Unbuilt(_) | Stop::Counted => unreachable!("only draw and bind refusals"),
@@ -3771,8 +3781,9 @@ mod tests {
     /// state that tests and writes depth, a render pipeline state, a compute pipeline state whose
     /// kernel writes a texture it does not read, and a block-compressed texture (where the device
     /// makes one) each count their own notes once, at their make; three draws under those states
-    /// and three dispatches of that kernel count none; and a pass that resolves counts its note
-    /// at each encoder made of it.
+    /// and three dispatches of that kernel count none, and the pass of the draws, which clears its
+    /// RGBA8Unorm target, counts its note once, at its encoder's make; and a pass that clears and
+    /// resolves counts both its notes at each encoder made of it.
     #[test]
     fn precision_notes_are_counted_at_each_make_and_never_at_a_draw_on_vulkan() {
         let platform = RtPlatform::new();
@@ -3921,9 +3932,14 @@ mod tests {
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), done);
-        assert_eq!((note_counts(), refusals()), (before, refused));
+        // The pass's `MTLLoadActionClear` of a unorm target: the device's conversion of the clear
+        // colour, the pass's note, counted at its encoder's make alone.
+        let clear = rt::PrecisionNote::DeviceColorConversion.code();
+        assert_eq!(rise(&before, &note_counts()), [(clear.to_owned(), 1)]);
+        assert_eq!(refusals(), refused);
+        assert!(crate::rt_platform::precision::said(clear));
 
-        // A pass that resolves, its encoder made twice.
+        // A pass that clears and resolves, its encoder made twice.
         // `MTLTextureType2DMultisample` of 4 samples, render target usage and Private storage.
         let samples = TextureDesc {
             texture_type: 4,
@@ -3948,7 +3964,8 @@ mod tests {
         let before = note_counts();
         assert_eq!(run(&made(), &resolving, Vec::new()), done);
         assert_eq!(run(&made(), &resolving, Vec::new()), done);
-        assert_eq!(rise(&before, &note_counts()), [(resolve.to_owned(), 2)]);
+        let both = [(clear.to_owned(), 2), (resolve.to_owned(), 2)];
+        assert_eq!(rise(&before, &note_counts()), both);
         assert!(crate::rt_platform::precision::said(resolve));
     }
 
@@ -4273,6 +4290,9 @@ mod tests {
     /// `MTLIndirectCommandTypeDrawIndexed`.
     const DRAW_INDEXED: u64 = 2;
 
+    /// `MTLIndirectCommandTypeConcurrentDispatch`.
+    const CONCURRENT_DISPATCH: u64 = 1 << 5;
+
     /// A descriptor of indexed draws that inherit the pipeline state and bind `vertex` vertex
     /// buffers and one fragment buffer each.
     fn icb_desc(vertex: u64) -> IcbDesc {
@@ -4414,16 +4434,16 @@ mod tests {
     }
 
     /// Indirect command buffers are rt's (`super::super::icb`): a buffer of indexed draws alone,
-    /// or of plain draws alone, that inherit the pipeline state is made with Metal's answers, a
-    /// kernel encodes its commands
+    /// of plain draws alone, or of both, that inherit the pipeline state is made with Metal's
+    /// answers, a kernel encodes its commands
     /// through its `gpuResourceID`, and an execution of a range the CPU gives or a buffer holds
     /// draws those commands with the encoder's pipeline state, the last drawn on top; an empty
     /// range draws nothing. A blit's reset of a command leaves it drawing nothing until a kernel
     /// encodes it again, and an optimize and a synchronize record nothing. A range past the
     /// commands, a range buffer's offset off a multiple of 4 or without 8 bytes after it, and an
     /// execution with no pipeline state set or in a compute encoder are Metal's refusals; a state
-    /// made without `supportIndirectCommandBuffers` and a buffer of two draw kinds together, of
-    /// commands that set their own pipeline state, of 32 vertex buffers or of no commands are
+    /// made without `supportIndirectCommandBuffers` and a buffer of draws and dispatches together,
+    /// of commands that set their own pipeline state, of 32 vertex buffers or of no commands are
     /// rt's gaps;
     /// the CPU's encodes, reset and copies and a buffer of a resource index are unbuilt; each is
     /// counted and draws or makes nothing. On a device without
@@ -4463,16 +4483,22 @@ mod tests {
         let other = make(&icb_desc(1), 1).expect("a second buffer");
         assert!(other.unique_identifier() > icb.unique_identifier());
 
-        // Plain draws alone are made. Plain and indexed draws together, commands that set their
-        // own pipeline state, 32 vertex buffers and no commands: rt's gaps. A resource index:
-        // unbuilt.
+        // Plain draws alone are made, and so are plain and indexed draws together. Plain draws
+        // and dispatches together, commands that set their own pipeline state, 32 vertex buffers
+        // and no commands: rt's gaps. A resource index: unbuilt.
         let plain = IcbDesc {
             command_types: 1,
             ..icb_desc(1)
         };
         assert_eq!(make(&plain, 2).expect("a buffer of plain draws").size(), 2);
-        let drawing = IcbDesc {
+        let both = IcbDesc {
             command_types: 1 | DRAW_INDEXED,
+            ..icb_desc(1)
+        };
+        let both = make(&both, 2).expect("a buffer of plain and indexed draws");
+        assert_eq!(both.size(), 2);
+        let drawing = IcbDesc {
+            command_types: 1 | CONCURRENT_DISPATCH,
             ..icb_desc(1)
         };
         let own_states = IcbDesc {
