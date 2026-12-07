@@ -893,7 +893,8 @@ type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize)>;
 #[derive(Default)]
 struct VariantSamples {
     device: usize,
-    makes: std::collections::BTreeMap<(usize, u64), rt::VariantMake>,
+    next: u64,
+    pending: Vec<(usize, rt::VariantMake)>,
 }
 
 pub(super) fn wait_span(waits: u32, began: u64, first_wait: u64, ended: u64) -> Option<u64> {
@@ -902,29 +903,43 @@ pub(super) fn wait_span(waits: u32, began: u64, first_wait: u64, ended: u64) -> 
 }
 
 impl VariantSamples {
-    // follow and the session summary can only see completed makes still in rt's 256-entry
-    // ring. Retaining the slowest before eviction needs rt's variant_made writer.
+    // rt numbers makes when they end and keeps the last 256. A make evicted before
+    // the next summary or device switch is no longer available to either reader.
     fn collect(&mut self, recent: Vec<rt::VariantMake>) {
-        for make in recent {
-            if make.waits > 0 && make.ended != 0 {
-                self.makes.insert((self.device, make.number), make);
-            }
+        if let Some(last) = recent.last() {
+            self.next = last.number + 1;
         }
+        self.pending.extend(
+            recent
+                .into_iter()
+                .filter(|m| m.waits > 0 && m.ended != 0)
+                .map(|m| (self.device, m)),
+        );
     }
 
-    fn follow(&mut self, previous: Option<Vec<rt::VariantMake>>) -> usize {
-        if let Some(recent) = previous {
+    fn follow(&mut self, previous: impl FnOnce(u64) -> Option<Vec<rt::VariantMake>>) -> usize {
+        if let Some(recent) = previous(self.next) {
             self.collect(recent);
             self.device += 1;
+            self.next = 0;
         }
         self.device
+    }
+
+    fn summary(
+        &mut self,
+        current: impl FnOnce(u64) -> Vec<rt::VariantMake>,
+    ) -> Vec<(usize, rt::VariantMake)> {
+        self.collect(current(self.next));
+        std::mem::take(&mut self.pending)
     }
 }
 
 static VARIANT_SAMPLES: crate::core::sync::Mutex<VariantSamples> =
     crate::core::sync::Mutex::new(VariantSamples {
         device: 0,
-        makes: std::collections::BTreeMap::new(),
+        next: 0,
+        pending: Vec::new(),
     });
 
 /// The process's [`Folding`], once a device is made.
@@ -1060,7 +1075,7 @@ fn follow(counters: rt::Counters) -> usize {
     let mut kinds = Vec::new();
     let device = VARIANT_SAMPLES
         .lock()
-        .follow(latest.as_ref().map(|(c, ..)| c.variant_makes(0)));
+        .follow(|from| latest.as_ref().map(|(c, ..)| c.variant_makes(from)));
     if let Some((before, folded, read)) = latest.as_mut() {
         let metrics = before.metrics();
         fold(folded, folded_counts(&metrics));
@@ -1346,11 +1361,12 @@ pub(super) fn gauges() -> Option<rt::Gauges> {
 
 pub(super) fn slow_variant_makes() -> Vec<(usize, rt::VariantMake)> {
     let latest = COUNTERS.lock();
-    let mut samples = VARIANT_SAMPLES.lock();
-    if let Some((counters, ..)) = latest.as_ref() {
-        samples.collect(counters.variant_makes(0));
-    }
-    samples.makes.iter().map(|(&(id, _), &m)| (id, m)).collect()
+    VARIANT_SAMPLES.lock().summary(|from| {
+        latest
+            .as_ref()
+            .map(|(c, ..)| c.variant_makes(from))
+            .unwrap_or_default()
+    })
 }
 
 /// rt's last ended makes of compute kernels' pipelines for a dispatch's variant, of the process's
@@ -3387,7 +3403,7 @@ mod tests {
     use crate::core::platform::values::{OptionSet, TextureDesc};
 
     #[test]
-    fn diag_follow_collects_resident_waits_and_separates_device_numbers() {
+    fn diag_summaries_drain_waits_once_across_device_switches() {
         use crate::core::platform::resource::{ComputePipeline as _, Library as _};
         let device = RtPlatform::new().system_default_device().unwrap();
         let lib = device
@@ -3414,33 +3430,36 @@ mod tests {
         slow.ended = 200;
         slow.waits = 1;
         let mut samples = VariantSamples::default();
-        assert_eq!(samples.follow(None), 0);
-        samples.collect(vec![slow]);
-        let mut second = slow;
-        second.number = 1;
-        let mut unfinished = slow;
-        unfinished.number = 2;
-        unfinished.ended = 0;
-        let mut unwaited = slow;
-        unwaited.number = 3;
-        unwaited.waits = 0;
-        // Only these ring residents are visible at the switch. A previously evicted,
-        // unsampled make cannot be recovered here.
-        assert_eq!(
-            samples.follow(Some(vec![slow, second, unfinished, unwaited])),
-            1
-        );
-        slow.ended = 250;
-        samples.collect(vec![slow]);
-        samples.collect(vec![slow]);
-        assert_eq!(
-            samples
-                .makes
+        assert_eq!(samples.follow(|_| None), 0);
+        let mut ring = [slow; 5];
+        for (number, make) in ring.iter_mut().enumerate() {
+            make.number = number as u64;
+        }
+        ring[2].ended = 0;
+        ring[3].waits = 0;
+        // Model rt's ordered, inclusive `variant_makes(from)` for successive ring snapshots.
+        let read = |end: usize, from: u64| {
+            ring[..end]
                 .iter()
-                .map(|(&key, m)| (key, m.ended))
-                .collect::<Vec<_>>(),
-            [((0, 0), 200), ((0, 1), 200), ((1, 0), 250)]
+                .filter(|m| m.number >= from)
+                .copied()
+                .collect()
+        };
+        let numbers = |rows: Vec<(usize, rt::VariantMake)>| {
+            rows.into_iter()
+                .map(|(device, m)| (device, m.number))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(samples.summary(|from| read(1, from))), [(0, 0)]);
+        assert_eq!(numbers(samples.summary(|from| read(4, from))), [(0, 1)]);
+        assert!(samples.summary(|from| read(4, from)).is_empty());
+        assert_eq!(samples.follow(|from| Some(read(5, from))), 1);
+        assert_eq!(
+            numbers(samples.summary(|from| read(5, from))),
+            [(0, 4), (1, 0), (1, 1), (1, 4)]
         );
+        assert_eq!(samples.pending.capacity(), 0);
+        assert!(samples.summary(|from| read(5, from)).is_empty());
     }
 
     #[test]
