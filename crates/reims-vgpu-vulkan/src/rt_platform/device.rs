@@ -1344,8 +1344,21 @@ pub(crate) const SHADER_CACHE_CAPACITY: u64 = 25 << 30;
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) const SHADER_CACHE_CAPACITY: u64 = 1 << 30;
 
+// Imports receive rt's device. Resolve the platform's worker once, at import time.
+#[cfg(windows)]
+static COPY_WORKERS: crate::core::sync::Mutex<
+    std::collections::BTreeMap<vk::Device, std::sync::Weak<super::copied::CopyWorker>>,
+> = crate::core::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+pub(super) fn copy_worker(device: &rt::Device) -> std::sync::Weak<super::copied::CopyWorker> {
+    COPY_WORKERS.lock()[&device.raw().device.handle()].clone()
+}
+
 /// `id<MTLDevice>` on metal2vulkan-runtime: rt's device and what the platform read of it.
 pub struct RtDevice {
+    #[cfg(windows)]
+    copy_worker: Arc<super::copied::CopyWorker>,
     /// rt's device.
     rt: rt::Device,
     /// What its answers depend on.
@@ -1393,6 +1406,14 @@ pub struct HostGpu {
     /// Its DXGI adapter's LUID (`VkPhysicalDeviceIDProperties::deviceLUID`); `None` where the
     /// device says it has no valid one, as off Windows.
     pub luid: Option<[u8; vk::LUID_SIZE]>,
+}
+
+#[cfg(windows)]
+impl Drop for RtDevice {
+    fn drop(&mut self) {
+        COPY_WORKERS.lock().remove(&self.rt.raw().device.handle());
+        self.copy_worker.close();
+    }
 }
 
 impl RtDevice {
@@ -1674,6 +1695,14 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     let order = || Arc::clone(loss.flights());
     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
     Ok(RtObj::new(RtDevice {
+        #[cfg(windows)]
+        copy_worker: {
+            let worker = Arc::new(super::copied::CopyWorker::new());
+            COPY_WORKERS
+                .lock()
+                .insert(device.raw().device.handle(), Arc::downgrade(&worker));
+            worker
+        },
         rt: device,
         facts,
         caps,

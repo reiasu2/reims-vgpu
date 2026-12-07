@@ -1754,6 +1754,47 @@ fn allocations_line(m: &rt::Metrics) -> String {
     )
 }
 
+fn large_drops_line(id: rt::BlockId, stats: &super::copied::DropsStats, state: &str) -> String {
+    let timing = |part: &super::copied::CopyTiming| {
+        format!(
+            "total_ns={} max_ns={} p50_upper_ns={} p95_upper_ns={}",
+            part.total_ns,
+            part.max_ns,
+            part.percentile_ns(stats.calls.div_ceil(2)),
+            part.percentile_ns((stats.calls * 95).div_ceil(100))
+        )
+    };
+    format!(
+        "reims-vgpu: rt-diag large Drops: block={id:?} {state} calls={} ranges={} read_bytes={} written_bytes={} parallel={} lock({}) copy({})\n",
+        stats.calls,
+        stats.ranges,
+        stats.read,
+        stats.written,
+        stats.parallel,
+        timing(&stats.lock),
+        timing(&stats.copy)
+    )
+}
+
+pub(super) fn large_drops_released(id: rt::BlockId, stats: &super::copied::DropsStats) {
+    if stats.calls > 0 {
+        say(&large_drops_line(id, stats, "released"));
+    }
+}
+
+fn slow_variant_line(
+    number: u64,
+    key: &impl std::fmt::Debug,
+    start: rt::VariantStart,
+    began: u64,
+    first_wait: u64,
+    ended: u64,
+    waits: u32,
+) -> Option<String> {
+    // variant_makes contains only ended makes, including failed creations.
+    (waits > 0 && ended != 0).then(|| format!("reims-vgpu: rt-diag slow VariantMake: number={number} key={key:?} start={start:?} began={began} first_wait={first_wait} ended={ended} waits={waits} ended_minus_first_wait_ns={}", ended - first_wait))
+}
+
 /// The line of rt's pipeline makes in `m` (the module's docs, "rt's pipeline makes").
 fn pipelines_line(m: &rt::Metrics) -> String {
     let ms = |nanos: u64| nanos as f64 / 1e6;
@@ -2712,6 +2753,21 @@ pub fn write() {
         let _ = writeln!(out, "{}", allocations_line(&m));
         let _ = writeln!(out, "{}", timed_parts_line(&m));
         let _ = writeln!(out, "{}", pipelines_line(&m));
+        if let Some(makes) = super::device::variant_makes() {
+            for make in makes {
+                if let Some(line) = slow_variant_line(
+                    make.number,
+                    &make.variant,
+                    make.start,
+                    make.began,
+                    make.first_wait,
+                    make.ended,
+                    make.waits,
+                ) {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+        }
         // The textures rt cleared at their make, which placed images skip
         // (`texture::PLACED_IMAGES_CODE`), and the Private memory it holds now.
         let (private, idle, blocks) = super::device::gauges().map_or((0, 0, 0), |g| {
@@ -2772,6 +2828,11 @@ pub fn write() {
     }
     #[cfg(windows)]
     super::d3d11_surface::write_import_answers(&mut out);
+    for (id, stats) in super::copied::large_drops_stats() {
+        if stats.calls > 0 {
+            out.push_str(&large_drops_line(id, &stats, "live"));
+        }
+    }
     if !out.is_empty() {
         say(&out);
     }
@@ -3878,5 +3939,19 @@ mod tests {
         );
         // SAFETY: both deallocators ran: rt holds no import of the memory.
         unsafe { std::alloc::dealloc(memory, layout) };
+    }
+    #[test]
+    fn slow_variant_reports_only_completed_waits() {
+        let line = |end, waits| {
+            slow_variant_line(7, &[4, 8, 1], rt::VariantStart::Ahead, 100, 125, end, waits)
+        };
+        assert_eq!(line(190, 0), None);
+        assert_eq!(line(0, 1), None);
+        assert_eq!(
+            line(190, 2).as_deref(),
+            Some(
+                "reims-vgpu: rt-diag slow VariantMake: number=7 key=[4, 8, 1] start=Ahead began=100 first_wait=125 ended=190 waits=2 ended_minus_first_wait_ns=65"
+            )
+        );
     }
 }

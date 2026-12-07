@@ -303,6 +303,130 @@ pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
 /// The bytes a sync compares at a time.
 const CHUNK: usize = 4096;
 
+const LARGE_DROPS_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Default)]
+pub(super) struct CopyTiming {
+    pub(super) total_ns: u64,
+    pub(super) max_ns: u64,
+    // Bucket i ends at 2^i microseconds. The last bucket includes overflow.
+    buckets: [u64; 32],
+}
+
+impl CopyTiming {
+    fn note(&mut self, ns: u64) {
+        self.total_ns += ns;
+        self.max_ns = self.max_ns.max(ns);
+        let us = ns.div_ceil(1000).max(1);
+        let bucket = (u64::BITS - (us - 1).leading_zeros()) as usize;
+        self.buckets[bucket.min(31)] += 1;
+    }
+
+    pub(super) fn percentile_ns(&self, rank: u64) -> u64 {
+        let mut seen = 0;
+        for (i, count) in self.buckets[..31].iter().enumerate() {
+            seen += count;
+            if seen >= rank {
+                return (1000 << i).min(self.max_ns);
+            }
+        }
+        self.max_ns
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DropsStats {
+    pub(super) calls: u64,
+    pub(super) ranges: u64,
+    pub(super) read: u64,
+    pub(super) written: u64,
+    pub(super) parallel: u64,
+    pub(super) lock: CopyTiming,
+    pub(super) copy: CopyTiming,
+}
+
+struct LargeDrops {
+    stats: Mutex<DropsStats>,
+    #[cfg(windows)]
+    worker: Weak<CopyWorker>,
+}
+
+#[cfg(windows)]
+pub(super) struct CopyWorker(Mutex<WorkerState>);
+
+#[cfg(windows)]
+enum WorkerState {
+    Idle,
+    Running {
+        jobs: std::sync::mpsc::Sender<Arc<Copied>>,
+        done: std::sync::mpsc::Receiver<()>,
+        thread: std::thread::JoinHandle<()>,
+    },
+    Closed,
+}
+
+#[cfg(windows)]
+impl CopyWorker {
+    pub(super) fn new() -> Self {
+        let disabled = std::env::var_os("REIMS_VGPU_COPIED_PARALLEL_DISABLE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        Self(Mutex::new(if disabled {
+            WorkerState::Closed
+        } else {
+            WorkerState::Idle
+        }))
+    }
+
+    // The submitter owns base and reserves this slot until both halves finish.
+    fn try_copy(&self, copied: &Arc<Copied>) -> bool {
+        let Some(mut slot) = self.0.try_lock() else {
+            return false;
+        };
+        slot.copy_locked(copied)
+    }
+
+    pub(super) fn close(&self) {
+        let old = std::mem::replace(&mut *self.0.lock(), WorkerState::Closed);
+        if let WorkerState::Running { jobs, thread, .. } = old {
+            drop(jobs);
+            thread.join().expect("copy worker exited");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WorkerState {
+    fn copy_locked(&mut self, copied: &Arc<Copied>) -> bool {
+        if matches!(self, WorkerState::Idle) {
+            let (jobs, next) = std::sync::mpsc::channel::<Arc<Copied>>();
+            let (finished, done) = std::sync::mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("reims-vgpu.copy".into())
+                .spawn(move || {
+                    for copied in next {
+                        copied.copy_bytes(copied.split()..copied.len);
+                        drop(copied);
+                        finished
+                            .send(())
+                            .expect("copy submitter holds the receiver");
+                    }
+                });
+            let Ok(thread) = thread else {
+                *self = WorkerState::Closed;
+                return false;
+            };
+            *self = WorkerState::Running { jobs, done, thread };
+        }
+        let WorkerState::Running { jobs, done, .. } = self else {
+            return false;
+        };
+        jobs.send(Arc::clone(copied)).expect("live copy worker");
+        copied.copy_bytes(0..copied.split());
+        done.recv().expect("copy worker completed its half");
+        true
+    }
+}
+
 /// A chunk's 8-byte words.
 const WORDS: usize = CHUNK / 8;
 
@@ -485,6 +609,10 @@ pub(super) unsafe fn import(
     let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
     let mut copied = copied.ok_or(Uncopied::NoMemory)?;
     if kind == Kind::Drops {
+        #[cfg(windows)]
+        if let Some(large) = &mut copied.large {
+            large.worker = super::device::copy_worker(device);
+        }
         copied.why = crate::core::platform::values::pages_why();
     }
     let code = match kind {
@@ -510,6 +638,18 @@ pub(super) unsafe fn import(
     drop(replaced);
     LIVE.fetch_add(1, Ordering::Release);
     Ok(taken)
+}
+
+pub(super) fn large_drops_stats() -> Vec<(rt::BlockId, DropsStats)> {
+    // Release COPIES before dropping a strong reference: Copied::drop takes COPIES.
+    let live: Vec<_> = COPIES
+        .lock()
+        .iter()
+        .filter_map(|(&id, entry)| Some((id, entry.copy.upgrade()?)))
+        .collect();
+    live.into_iter()
+        .filter_map(|(id, copied)| Some((id, copied.large.as_ref()?.stats.lock().clone())))
+        .collect()
 }
 
 /// Whether a copy is live.
@@ -583,6 +723,23 @@ impl Ranges {
     /// Whether it holds no byte.
     fn is_empty(&self) -> bool {
         matches!(self, Self::Known(ranges) if ranges.is_empty())
+    }
+
+    fn count(&self) -> u64 {
+        match self {
+            Self::All => 1,
+            Self::Known(ranges) => ranges.len().to_u64(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn whole(&self, len: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Known(ranges) => {
+                matches!(ranges.as_slice(), [range] if range.start == 0 && range.end == len)
+            }
+        }
     }
 
     /// Adds `bytes`, joined with each range it overlaps or touches; every byte, where it lies
@@ -867,7 +1024,7 @@ pub(super) fn copy_in(copies: &[CopyUse]) {
         let chunks = u.reads.chunks(&u.writes, u.copied.len);
         tally.note(
             &u.copied,
-            u.copied.copy_in_use(chunks, !u.writes.is_empty()),
+            u.copied.copy_in_use(chunks, !u.writes.is_empty(), &u.reads),
             (&clock, at),
         );
     }
@@ -905,11 +1062,11 @@ impl Drop for InFlightDrops {
 
 /// A Managed buffer at `offset` in `copied`'s block, of which rt keeps a device copy, named
 /// `bytes` of its own changed (`didModifyRange:`): the chunks of the pages they reach are copied in
-/// now ([`Copied::copy_in`]), before rt is told, as at a commit that reads them, and counted as a
+/// now ([`Copied::copy_in_use`]), before rt is told, as at a commit that reads them, and counted as a
 /// commit's copy in is, as no commit. rt copies the bytes named from the copy into its device copy
 /// at the next commit of any command buffer, which need not use the copy (the module's docs,
 /// "Named to a device copy").
-pub(super) fn modified(copied: &Copied, offset: u64, bytes: Range<u64>) {
+pub(super) fn modified(copied: &Arc<Copied>, offset: u64, bytes: Range<u64>) {
     let at = |byte: u64| {
         offset
             .saturating_add(byte)
@@ -925,7 +1082,7 @@ pub(super) fn modified(copied: &Copied, offset: u64, bytes: Range<u64>) {
     let clock = crate::os::OsClock::new();
     let began = clock.now_mono();
     let mut tally = Tally::default();
-    let copied_in = copied.copy_in(named.chunks(&Ranges::EMPTY, copied.len));
+    let copied_in = copied.copy_in_use(named.chunks(&Ranges::EMPTY, copied.len), false, &named);
     tally.note(copied, copied_in, (&clock, began));
     tally.count(false);
     synced(IN_BYTES_CODE, tally.written, &clock, began);
@@ -1008,6 +1165,7 @@ fn synced(code: &'static str, written: u64, clock: &crate::os::OsClock, began: M
 
 /// A copy of pages and its base (the module's docs).
 pub struct Copied {
+    large: Option<Box<LargeDrops>>,
     /// The pages' first byte.
     home: NonNull<u8>,
     /// The copy's first byte.
@@ -1055,6 +1213,9 @@ impl Drop for Copied {
             if gone.is_some() {
                 LIVE.fetch_sub(1, Ordering::Release);
             }
+        }
+        if let (Some(large), Some(block)) = (&mut self.large, &self.block) {
+            super::diag::large_drops_released(block.id, large.stats.get_mut());
         }
         let release = self.release.lock().take();
         if let Some(release) = release {
@@ -1105,6 +1266,13 @@ impl Copied {
             std::ptr::copy_nonoverlapping(copy.as_ptr(), to, 8 * words);
         }
         Some(Copied {
+            large: (kind == Kind::Drops && len >= LARGE_DROPS_BYTES).then(|| {
+                Box::new(LargeDrops {
+                    stats: Mutex::default(),
+                    #[cfg(windows)]
+                    worker: Weak::new(),
+                })
+            }),
             home,
             copy,
             base: Mutex::new(base.into_boxed_slice()),
@@ -1123,10 +1291,15 @@ impl Copied {
     /// GPU writes are dropped, the chunks, or the whole of the pages where a use can write it
     /// (`writes`; [`Self::copy_drops`]); nothing into one of unchanging pages ("Unchanging
     /// pages").
-    fn copy_in_use(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
+    fn copy_in_use(
+        self: &Arc<Self>,
+        chunks: impl Iterator<Item = Range<usize>>,
+        writes: bool,
+        reads: &Ranges,
+    ) -> (u64, u64) {
         match self.kind {
             Kind::Merges => {}
-            Kind::Drops => return self.copy_drops(chunks, writes),
+            Kind::Drops => return self.copy_drops(chunks, writes, reads),
             Kind::Unchanging { .. } => return (0, 0),
         }
         let mut base = self.base.lock();
@@ -1158,8 +1331,9 @@ impl Copied {
     }
 
     /// Syncs a read-only use of `self` over `chunks`.
-    fn copy_in(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
-        self.copy_in_use(chunks, false)
+    #[cfg(test)]
+    fn copy_in(self: &Arc<Self>, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
+        self.copy_in_use(chunks, false, &Ranges::EMPTY)
     }
 
     /// Writes the pages into a copy of them whose GPU writes are dropped ("Writes dropped"), for
@@ -1168,40 +1342,83 @@ impl Copied {
     /// (`writers_in_flight`), or where one was committed since the last whole write made with none
     /// in flight (`gpu_dirty`); else each chunk of `chunks` as it is, with no compare. The bytes
     /// written, twice.
-    fn copy_drops(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
+    fn copy_drops(
+        self: &Arc<Self>,
+        chunks: impl Iterator<Item = Range<usize>>,
+        writes: bool,
+        reads: &Ranges,
+    ) -> (u64, u64) {
+        let observed = self.large.as_ref().filter(|_| !writes);
+        let before = observed.map(|_| rt::host_time());
         let _held = self.base.lock();
+        let locked = observed.map(|_| rt::host_time());
         if writes {
             self.gpu_dirty.store(true, Ordering::Release);
             let len = self.copy_whole_locked();
             return (len, len);
         }
         let dirty = self.gpu_dirty.swap(false, Ordering::AcqRel);
-        if dirty || self.writers_in_flight.load(Ordering::Acquire) > 0 {
+        let (written, parallel) = if dirty || self.writers_in_flight.load(Ordering::Acquire) > 0 {
             let len = self.copy_whole_locked();
             if self.writers_in_flight.load(Ordering::Acquire) > 0 {
                 self.gpu_dirty.store(true, Ordering::Release);
             }
-            return (len, len);
-        }
-        let mut written = 0_u64;
-        for run in chunks {
-            let (at, past) = (run.start * CHUNK, (run.end * CHUNK).min(self.len));
-            if at >= past {
-                continue;
+            (len, false)
+        } else {
+            #[cfg(windows)]
+            let parallel = observed.is_some_and(|large| {
+                reads.whole(self.len)
+                    && large
+                        .worker
+                        .upgrade()
+                        .is_some_and(|worker| worker.try_copy(self))
+            });
+            #[cfg(not(windows))]
+            let parallel = false;
+            if parallel {
+                (self.len.to_u64(), true)
+            } else {
+                let mut written = 0;
+                for run in chunks {
+                    let at = run.start * CHUNK;
+                    let past = (run.end * CHUNK).min(self.len);
+                    if at < past {
+                        self.copy_bytes(at..past);
+                        written += (past - at).to_u64();
+                    }
+                }
+                (written, false)
             }
-            // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
-            // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
-            // write at any time is read.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.home.as_ptr().add(at),
-                    self.copy.as_ptr().add(at),
-                    past - at,
-                );
-            }
-            written += (past - at).to_u64();
+        };
+        if let (Some(large), Some(before), Some(locked)) = (observed, before, locked) {
+            let ended = rt::host_time();
+            let mut stats = large.stats.lock();
+            stats.calls += 1;
+            stats.ranges += reads.count();
+            stats.read += written;
+            stats.written += written;
+            stats.parallel += u64::from(parallel);
+            stats.lock.note(locked.saturating_sub(before));
+            stats.copy.note(ended.saturating_sub(locked));
         }
         (written, written)
+    }
+
+    #[cfg(windows)]
+    fn split(&self) -> usize {
+        (self.len / 2) / CHUNK * CHUNK
+    }
+
+    fn copy_bytes(&self, bytes: Range<usize>) {
+        // SAFETY: callers hold base through completion and pass only in-bounds, disjoint runs.
+        // On the worker its Arc keeps both mappings alive. Guest memory is read by raw copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.home.as_ptr().add(bytes.start),
+                self.copy.as_ptr().add(bytes.start),
+                bytes.len(),
+            )
+        };
     }
 
     /// Writes into the pages the bytes of the copy that differ from the base where the pages'
@@ -1478,7 +1695,7 @@ mod tests {
         // SAFETY: the pages are the test's own, written below only through `home`.
         unsafe { home.as_ptr().write_bytes(0x11, len) };
         // SAFETY: the pages live until the test's end, past the copy.
-        let copied = unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy");
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.expect("a copy"));
         assert_eq!(bytes(copied.copy, len), vec![0x11; len]);
         // SAFETY: the copy's memory holds `TAIL` bytes past the pages'.
         let tail = bytes(unsafe { copied.copy.add(len) }, TAIL);
@@ -1830,12 +2047,18 @@ mod tests {
         used.add_ranges(&copied, false, 0, [0..chunk, 2 * chunk..end]);
         let uses = used.take();
         let rest = uses[0].reads.chunks(&uses[0].writes, len);
-        assert_eq!(copied.copy_in_use(rest, false), (3 * chunk, 3 * chunk));
+        assert_eq!(
+            copied.copy_in_use(rest, false, &Ranges::EMPTY),
+            (3 * chunk, 3 * chunk)
+        );
         assert_eq!(bytes(copied.copy, len), vec![0x22; len], "the rest");
 
         // A read of a chunk that did not change writes it all the same, with no compare.
         let again = std::iter::once(1..2);
-        assert_eq!(copied.copy_in_use(again, false), (chunk, chunk));
+        assert_eq!(
+            copied.copy_in_use(again, false, &Ranges::EMPTY),
+            (chunk, chunk)
+        );
     }
 
     /// A copy whose writes are dropped is written whole, whatever a read reaches, while a command
@@ -1854,7 +2077,7 @@ mod tests {
         let copied = Arc::new(unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy"));
         let (chunk, whole) = (CHUNK.to_u64(), len.to_u64());
         assert_eq!(
-            copied.copy_in_use(first(), false).0,
+            copied.copy_in_use(first(), false, &Ranges::EMPTY).0,
             chunk,
             "the chunk read"
         );
@@ -1867,12 +2090,12 @@ mod tests {
         let in_flight = InFlightDrops::new(&uses);
         assert_eq!(copied.writers_in_flight.load(Ordering::Acquire), 1);
         assert_eq!(
-            copied.copy_in_use(first(), true).0,
+            copied.copy_in_use(first(), true, &Ranges::EMPTY).0,
             whole,
             "whole at its commit"
         );
         assert_eq!(
-            copied.copy_in_use(first(), false).0,
+            copied.copy_in_use(first(), false, &Ranges::EMPTY).0,
             whole,
             "whole while in flight"
         );
@@ -1884,7 +2107,7 @@ mod tests {
 
         // The first read after it is whole, the GPU's byte put back; the next, its chunk alone.
         assert_eq!(
-            copied.copy_in_use(first(), false).0,
+            copied.copy_in_use(first(), false, &Ranges::EMPTY).0,
             whole,
             "whole after it"
         );
@@ -1894,9 +2117,283 @@ mod tests {
             "the GPU's byte put back"
         );
         assert_eq!(
-            copied.copy_in_use(first(), false).0,
+            copied.copy_in_use(first(), false, &Ranges::EMPTY).0,
             chunk,
             "the chunk read alone again"
         );
+    }
+    #[cfg(windows)]
+    mod large {
+        use super::*;
+        const FRAME: usize = 3840 * 2160 * 4;
+
+        // The release owns both allocations until the last Arc (including the worker's) goes.
+        fn frame(worker: &Arc<CopyWorker>) -> Arc<Copied> {
+            let mut pages = chunks(FRAME / CHUNK);
+            for (i, word) in pages.iter_mut().enumerate() {
+                *word = i.to_u64().wrapping_mul(0x517cc1b727220a95);
+            }
+            let mut dest = chunks(FRAME / CHUNK);
+            let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
+            let to = NonNull::new(dest.as_mut_ptr().cast()).unwrap();
+            // SAFETY: separate allocations, FRAME bytes each, both owned by release below.
+            let mut copied =
+                unsafe { Copied::new(home, FRAME, Kind::Drops, (to, FRAME, None)) }.unwrap();
+            *copied.release.get_mut() = Some(Box::new(move || drop((pages, dest))));
+            copied.large.as_mut().unwrap().worker = Arc::downgrade(worker);
+            Arc::new(copied)
+        }
+
+        fn stats(copied: &Copied) -> DropsStats {
+            copied.large.as_ref().unwrap().stats.lock().clone()
+        }
+
+        fn read(copied: &Arc<Copied>, reads: Ranges) {
+            copy_in(&[CopyUse {
+                copied: Arc::clone(copied),
+                reads,
+                writes: Ranges::EMPTY,
+            }]);
+        }
+
+        fn check_bytes(copied: &Copied) {
+            // SAFETY: the worker completed before this check, and tests only mutate between syncs.
+            let (source, target) = unsafe {
+                (
+                    std::slice::from_raw_parts(copied.home.as_ptr(), FRAME),
+                    std::slice::from_raw_parts(copied.copy.as_ptr(), FRAME),
+                )
+            };
+            assert!(
+                target == source,
+                "first differing byte: {:?}",
+                target.iter().zip(source).position(|(a, b)| a != b)
+            );
+        }
+
+        #[test]
+        fn frame_static_pixels_pages_and_full_replacement() {
+            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
+            let copied = frame(&worker);
+            read(&copied, Ranges::All);
+            check_bytes(&copied);
+            let split = copied.split();
+            for size in [4, CHUNK] {
+                for start in [0, split - size, split, FRAME / 2, FRAME - size] {
+                    // SAFETY: this range lies in the test's source, with no copy in flight.
+                    unsafe {
+                        copied
+                            .home
+                            .as_ptr()
+                            .add(start)
+                            .write_bytes((start / size + size) as u8, size)
+                    };
+                    read(&copied, Ranges::All);
+                    check_bytes(&copied);
+                }
+            }
+            // SAFETY: the test exclusively owns the whole source between submissions.
+            unsafe { copied.home.as_ptr().write_bytes(0xab, FRAME) };
+            let mut whole = Ranges::EMPTY;
+            whole.add(0..FRAME);
+            read(&copied, whole);
+            check_bytes(&copied);
+            let stats = stats(&copied);
+            assert_eq!((stats.calls, stats.ranges, stats.parallel), (12, 12, 12));
+            assert_eq!(
+                (stats.read, stats.written),
+                (12 * FRAME.to_u64(), 12 * FRAME.to_u64())
+            );
+            worker.close();
+        }
+
+        #[test]
+        fn partial_blits_in_flight_writer_and_first_read_after_write() {
+            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
+            let copied = frame(&worker);
+            // SAFETY: test-owned source, before submitting.
+            unsafe { copied.home.as_ptr().write_bytes(0xaf, FRAME) };
+            let mut local = Ranges::EMPTY;
+            local.add(0..4);
+            // Two logical ranges in the first copied page.
+            local.add(8..12);
+            local.add(FRAME - 4..FRAME);
+            read(&copied, local.clone());
+            let s = stats(&copied);
+            assert_eq!((s.ranges, s.read, s.parallel), (3, 2 * CHUNK.to_u64(), 0));
+            // SAFETY: no work in flight, read the localized copy and its untouched interior.
+            unsafe {
+                assert_eq!(
+                    std::slice::from_raw_parts(copied.copy.as_ptr(), CHUNK),
+                    &[0xaf; CHUNK]
+                );
+                assert_eq!(copied.copy.as_ptr().add(CHUNK).read(), 0);
+                assert_eq!(
+                    std::slice::from_raw_parts(copied.copy.as_ptr().add(FRAME - CHUNK), CHUNK),
+                    &[0xaf; CHUNK]
+                );
+            }
+            let mut near = Ranges::EMPTY;
+            near.add(4..FRAME - 4);
+            read(&copied, near);
+            assert_eq!(stats(&copied).parallel, 0);
+            check_bytes(&copied);
+            let used = Used::default();
+            used.add(Some(&copied), true);
+            let uses = used.take();
+            let flight = InFlightDrops::new(&uses);
+            copy_in(&uses);
+            assert_eq!(stats(&copied).calls, 2);
+            read(&copied, Ranges::All);
+            assert_eq!(stats(&copied).parallel, 0);
+            // SAFETY: simulate the GPU write before completing this writer.
+            unsafe { copied.copy.as_ptr().add(FRAME / 2).write(0) };
+            drop(flight);
+            read(&copied, local);
+            check_bytes(&copied);
+            let s = stats(&copied);
+            assert_eq!((s.calls, s.ranges, s.parallel), (4, 8, 0));
+            assert_eq!(s.written, (2 * CHUNK + 3 * FRAME).to_u64());
+            read(&copied, Ranges::All);
+            assert_eq!(stats(&copied).parallel, 1);
+            worker.close();
+        }
+
+        #[test]
+        fn imported_frame_uses_device_switch_and_live_snapshot() {
+            let device = RtPlatform::new().system_default_device().expect("host GPU");
+            let mut pages = chunks(FRAME / CHUNK);
+            let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
+            // SAFETY: release holds the source until the block is no longer synced.
+            let block = unsafe {
+                import(
+                    device.rt(),
+                    (home, FRAME.to_u64()),
+                    Kind::Drops,
+                    Box::new(move || drop(pages)),
+                )
+            }
+            .unwrap();
+            let fresh = Fresh(block.id);
+            let copied = of(block.id).unwrap();
+            // SAFETY: the test owns the source and no work is in flight.
+            unsafe { home.as_ptr().write_bytes(0x9d, FRAME) };
+            read(&copied, Ranges::All);
+            check_bytes(&copied);
+            let (_, stats) = large_drops_stats()
+                .into_iter()
+                .find(|(id, _)| *id == block.id)
+                .unwrap();
+            let disabled = std::env::var_os("REIMS_VGPU_COPIED_PARALLEL_DISABLE").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            assert_eq!(stats.parallel, u64::from(!disabled));
+            assert_eq!(
+                (stats.calls, stats.ranges, stats.read, stats.written),
+                (1, 1, FRAME.to_u64(), FRAME.to_u64())
+            );
+            drop(fresh);
+            drop(copied);
+            assert!(large_drops_stats().iter().all(|(id, _)| *id != block.id));
+        }
+
+        #[test]
+        fn busy_worker_falls_back_and_close_joins_accepted_job() {
+            let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
+            let first = frame(&worker);
+            let second = frame(&worker);
+            // SAFETY: these independent sources are modified before either job starts.
+            unsafe {
+                first.home.as_ptr().write_bytes(1, FRAME);
+                second.home.as_ptr().write_bytes(2, FRAME);
+            }
+            std::thread::scope(|scope| {
+                let (reserved, competing) = std::sync::mpsc::channel();
+                let (fallback_done, resume) = std::sync::mpsc::channel();
+                let (first, worker) = (&first, &worker);
+                scope.spawn(move || {
+                    let _base = first.base.lock();
+                    let mut slot = worker.0.try_lock().unwrap();
+                    reserved.send(()).unwrap();
+                    resume.recv().unwrap();
+                    assert!(slot.copy_locked(first));
+                });
+                competing.recv().unwrap();
+                read(&second, Ranges::All);
+                assert_eq!(stats(&second).parallel, 0);
+                check_bytes(&second);
+                fallback_done.send(()).unwrap();
+                worker.close();
+            });
+            check_bytes(&first);
+            assert!(matches!(*worker.0.lock(), WorkerState::Closed));
+            read(&first, Ranges::All);
+            assert_eq!(stats(&first).parallel, 0);
+            check_bytes(&first);
+        }
+
+        #[test]
+        #[ignore = "31.64 MiB host memcpy A/B benchmark"]
+        fn frame_copy_benchmark() {
+            let serial = Arc::new(CopyWorker(Mutex::new(WorkerState::Closed)));
+            let dual = Arc::new(CopyWorker(Mutex::new(WorkerState::Idle)));
+            let mut copied = frame(&serial);
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let worker = [&serial, &dual][mode];
+                    Arc::get_mut(&mut copied)
+                        .unwrap()
+                        .large
+                        .as_mut()
+                        .unwrap()
+                        .worker = Arc::downgrade(worker);
+                    // Warm both modes on the same physical addresses and exclude lazy thread startup.
+                    read(&copied, Ranges::All);
+                    let before = stats(&copied);
+                    let mut total = before.copy.total_ns;
+                    for i in 0..100 {
+                        // SAFETY: touch a different pixel between completed submissions.
+                        unsafe {
+                            copied
+                                .home
+                                .as_ptr()
+                                .add(((round * 100 + i) * 7919 % (FRAME / 4)) * 4)
+                                .write_bytes((i + 1) as u8, 4)
+                        };
+                        read(&copied, Ranges::All);
+                        let after = stats(&copied).copy.total_ns;
+                        times[mode].push(after - total);
+                        total = after;
+                    }
+                    assert_eq!(
+                        stats(&copied).parallel - before.parallel,
+                        100 * mode.to_u64()
+                    );
+                    check_bytes(&copied);
+                }
+            }
+            let mut p95 = [0; 2];
+            for (mode, samples) in times.iter_mut().enumerate() {
+                samples.sort_unstable();
+                let median = samples[249];
+                p95[mode] = samples[474];
+                println!(
+                    "{} bytes={} rounds=5 samples={} p50={:.6} ms p95={:.6} ms p50_GB/s={:.3} p95_GB/s={:.3}",
+                    ["serial", "parallel"][mode],
+                    FRAME,
+                    samples.len(),
+                    median as f64 / 1e6,
+                    p95[mode] as f64 / 1e6,
+                    FRAME as f64 / median as f64,
+                    FRAME as f64 / p95[mode] as f64
+                );
+            }
+            println!(
+                "p95 speedup={:.3}x latency_reduction={:.2}%",
+                p95[0] as f64 / p95[1] as f64,
+                100.0 * (1.0 - p95[1] as f64 / p95[0] as f64)
+            );
+            dual.close();
+        }
     }
 }
