@@ -15,8 +15,8 @@ class Connection:
     address: int
 
     @property
-    def ids(self):
-        return struct.unpack_from("<HH", self.descriptor, 8)
+    def identity(self):
+        return struct.unpack_from("<HHH", self.descriptor, 8)
 
     @property
     def count(self):
@@ -45,10 +45,10 @@ class Hub:
         cm.CM_Get_Device_Interface_ListW.argtypes = (ct.c_void_p, wt.LPCWSTR, wt.LPWSTR, wt.ULONG, wt.ULONG)
         length = wt.ULONG()
         if cm.CM_Get_Device_Interface_List_SizeW(ct.byref(length), ct.byref(guid), instance, 0) or length.value < 2:
-            raise OSError("cannot locate the selected iPad's USB hub")
+            raise OSError("cannot locate the selected device's USB hub")
         paths = ct.create_unicode_buffer(length.value)
         if cm.CM_Get_Device_Interface_ListW(ct.byref(guid), instance, paths, length.value, 0) or not paths.value:
-            raise OSError("cannot open the selected iPad's USB hub interface")
+            raise OSError("cannot open the selected device's USB hub interface")
         self.kernel.CreateFileW.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE)
         self.kernel.CreateFileW.restype = wt.HANDLE
         self.kernel.DeviceIoControl.argtypes = (wt.HANDLE, wt.DWORD, ct.c_void_p, wt.DWORD, ct.c_void_p,
@@ -85,3 +85,51 @@ class Hub:
         if size < 9:
             raise ValueError("incomplete USB configuration")
         return read(size)
+
+
+def protected_class(device_class, subclass, protocol):
+    # A disk, hub or boot keyboard/mouse needs a different host handoff.
+    return device_class in (8, 9) or (device_class, subclass, protocol) in ((3, 1, 1), (3, 1, 2))
+
+
+def configuration_is_forwardable(raw):
+    if len(raw) < 9 or raw[:2] != b"\x09\x02" or struct.unpack_from("<H", raw, 2)[0] != len(raw):
+        raise ValueError("invalid USB configuration descriptor")
+    forwardable = True
+    interfaces = set()
+    offset = 9
+    while offset < len(raw):
+        length = raw[offset]
+        if length < 2 or offset + length > len(raw):
+            raise ValueError("invalid descriptor in the USB configuration")
+        if raw[offset + 1] == 4:
+            if length < 9:
+                raise ValueError("short USB interface descriptor")
+            interfaces.add(raw[offset + 2])
+            if protected_class(*raw[offset + 5:offset + 8]):
+                forwardable = False
+        offset += length
+    if not interfaces or len(interfaces) != raw[4]:
+        raise ValueError("invalid USB interface count")
+    return forwardable
+
+
+def forwardable_configurations(hub, info):
+    if protected_class(*info.descriptor[4:7]):
+        raise ValueError("the selected USB device requires a dedicated host handoff")
+    values = set()
+    forwarded = set()
+    for index in range(info.count):
+        raw = hub.configuration(index)
+        usable = configuration_is_forwardable(raw)
+        value = raw[5]
+        if value == 0 or value in values:
+            raise ValueError("the USB device reported inconsistent configuration values")
+        values.add(value)
+        if usable:
+            forwarded.add(value)
+    if info.config not in values:
+        raise ValueError("the USB device did not report an active configuration")
+    if info.config not in forwarded:
+        raise ValueError("the active configuration contains storage, a hub or boot input")
+    return frozenset(forwarded)

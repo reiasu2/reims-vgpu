@@ -1,20 +1,31 @@
-"""Switch the tested iPad into NCM mode and pass transfers to its signed filter."""
+"""Pass USB transfers through a selected device's signed Windows filter."""
 
 from array import array
 from contextlib import contextmanager
 import hashlib
-from pathlib import Path
+import os
 from threading import Lock
+import time
 
 import usb.backend.libusb0
 import usb.core
 import usb.util
 
 
-IPAD = (0x05AC, 0x12AB)
-REVISION = 0x1503
 # User-mode library in libusb-win32-bin-1.4.0.2/bin/amd64.
 DLL_SHA256 = "0cd18719d5701e9cc642fc93a83f13830931d6f29f664fedbdf212bcb7c349bd"
+# Optional trace, enabled by setting REIMS_USB_DEBUG_LOG to a file path.
+DEBUG_LOG = os.environ.get("REIMS_USB_DEBUG_LOG")
+
+
+def debug_log(message):
+    if not DEBUG_LOG:
+        return
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as stream:
+            stream.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
 
 
 def backend_from(directory):
@@ -27,25 +38,57 @@ def backend_from(directory):
     return backend
 
 
-def filtered_ipad(backend, expected_count):
-    matches = []
+APPLE_VENDOR = 0x05AC
+
+
+def filtered_device(backend, info):
+    """The device libusb0's filter exposes for `info`, the hub's view of the captured port.
+
+    A device must match the hub's descriptor exactly, except an Apple device: its mode change
+    re-enumerates it with another revision or configuration count, and the filter can briefly
+    expose the old and new instances. Among Apple devices of the same vendor and product, the
+    hub's address picks one, then an exact match, then the only candidate.
+    """
+    expected = info.identity
+    lenient = expected[0] == APPLE_VENDOR
+    candidates = []
     for raw in backend.enumerate_devices():
         descriptor = backend.get_device_descriptor(raw)
-        if (descriptor.idVendor, descriptor.idProduct) == IPAD:
-            matches.append((raw, descriptor))
-    if len(matches) != 1:
-        raise OSError("The temporary filter did not expose exactly one iPad")
-    raw, descriptor = matches[0]
-    if descriptor.bcdDevice != REVISION or descriptor.bNumConfigurations != expected_count:
-        raise OSError("The filtered iPad does not match the USB hub descriptor")
+        identity = (descriptor.idVendor, descriptor.idProduct, descriptor.bcdDevice)
+        if identity[:2] != expected[:2]:
+            continue
+        try:
+            device = usb.core.Device(raw, backend)
+            address = getattr(device, "address", None)
+            bus = getattr(device, "bus", None)
+        except Exception:
+            address = bus = None
+        debug_log(f"expected={expected} count={info.count} address={info.address}; "
+                  f"seen={identity} count={descriptor.bNumConfigurations} bus={bus} address={address}")
+        candidates.append((raw, identity, descriptor.bNumConfigurations, address))
+    exact = [item for item in candidates if item[1] == expected and item[2] == info.count]
+    by_address = [item for item in candidates if item[3] is not None and item[3] == info.address]
+    if lenient and len(by_address) == 1:
+        chosen = by_address[0]
+    elif len(exact) == 1:
+        chosen = exact[0]
+    elif lenient and len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        debug_log(f"ambiguous; candidates={[(item[1], item[2], item[3]) for item in candidates]}")
+        raise OSError("The filter did not expose a unique device matching the USB hub descriptor")
+    debug_log(f"chosen={chosen[1]} count={chosen[2]} address={chosen[3]}")
+    raw = chosen[0]
     return raw, usb.core.Device(raw, backend)
 
 
-class Ipad:
-    def __init__(self, backend, info):
+class UsbDevice:
+    def __init__(self, backend, info, configurations):
         self.backend = backend
-        self.raw, self.dev = filtered_ipad(backend, info.count)
+        self.raw, self.dev = filtered_device(backend, info)
         self.descriptor = info.descriptor
+        self.identity = info.identity
+        self.configurations = configurations
         self.speed = info.speed - 1  # usbredir uses Windows' zero-based speed values
         self.config = info.config
         self.lock = Lock()
@@ -106,6 +149,8 @@ class Ipad:
     def control(self, setup, data):
         kind, request, value, index, length = setup
         if (kind, request) == (0, 9):
+            if value and value not in self.configurations:
+                raise OSError("The requested configuration requires a dedicated host handoff")
             with self.lock:
                 if value != self.config:
                     if self.in_flight:
@@ -128,7 +173,7 @@ class Ipad:
         with self.lock:
             cfg = usb.util.find_descriptor(self.dev, bConfigurationValue=self.config)
             if cfg is None:
-                raise OSError("the iPad has no active USB configuration")
+                raise OSError("the device has no active USB configuration")
             for interface in cfg:
                 index = interface.bInterfaceNumber
                 if interface.bAlternateSetting != self.alternates.get(index, 0):

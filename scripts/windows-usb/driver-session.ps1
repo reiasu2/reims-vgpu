@@ -6,15 +6,20 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Session')][string]$DriverDir,
     [Parameter(Mandatory, ParameterSetName = 'Session')][ValidateRange(1, 2147483647)][int]$OwnerPid,
     [Parameter(Mandatory, ParameterSetName = 'Session')][ValidatePattern('\A[a-f0-9]{32}\z', Options = 'CultureInvariant')][string]$Token,
-    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$Recover
+    [Parameter(ParameterSetName = 'Session')][switch]$ManagedSession,
+    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$Recover,
+    [Parameter(Mandatory, ParameterSetName = 'ListDevices')][switch]$ListDevices
 )
 
 $ErrorActionPreference = 'Stop'
 $script:settings = @('UpperFilters')
-$script:idPattern = '\AUSB\\VID_05AC&PID_12AB\\[a-zA-Z0-9_&-]{1,160}\z'
-$script:hardwareId = 'USB\VID_05AC&PID_12AB&REV_1503'
-$script:driverPattern = '\A\{88bae032-5a81-49f0-bc3d-a4ff138216d6\}\\[0-9]{4}\z'
+$script:idPattern = '\AUSB\\VID_[0-9a-f]{4}&PID_[0-9a-f]{4}\\[a-z0-9_&.-]{1,200}\z'
+$script:hardwarePattern = '\AUSB\\VID_[0-9a-f]{4}&PID_[0-9a-f]{4}&REV_[0-9a-f]{4}\z'
+$script:driverPattern = '\A\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\\[0-9]{4}\z'
+$script:legacyHardwareId = 'USB\VID_05AC&PID_12AB&REV_1503'
+$script:legacyDriverPattern = '\A\{88bae032-5a81-49f0-bc3d-a4ff138216d6\}\\[0-9]{4}\z'
 $script:control = 'SYSTEM\CurrentControlSet'
+# Keep the journal location so -Recover can restore an earlier preview session.
 $script:journalName = 'SOFTWARE\Reims.WindowsIpadAirM3AttachLab'
 $script:replugTimeoutSeconds = 90
 $script:unplugTimeoutSeconds = 90
@@ -24,8 +29,13 @@ $script:driverSha256 = 'CDA0070FE4F7C5DE5D3BB06FA6D7E29E6F6740C0F2FA319FB5C1AF23
 
 function Refuse([string]$Message) { throw [System.ApplicationException]::new($Message) }
 
+function Lock-DriverMutex([Threading.Mutex]$Mutex, [string]$BusyMessage) {
+    try { $acquired = $Mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { return }
+    if (-not $acquired) { Refuse $BusyMessage }
+}
+
 function Initialize-Native {
-    if ('ReimsIpad' -as [type]) { return }
+    if ('ReimsUsb' -as [type]) { return }
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -36,7 +46,7 @@ using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-public static class ReimsIpad {
+public static class ReimsUsb {
     [DllImport("cfgmgr32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
     static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling=true)]
@@ -65,7 +75,7 @@ public static class ReimsIpad {
     public static bool Present(string id) {
         uint rc = CM_Locate_DevNodeW(out uint node, id, 0);
         if (rc == 0x0d) return false; // CR_NO_SUCH_DEVNODE
-        if (rc != 0) throw new ApplicationException("Windows could not query the iPad device node.");
+        if (rc != 0) throw new ApplicationException("Windows could not query the USB device node.");
         return true;
     }
     public static bool Started(string id) {
@@ -77,7 +87,7 @@ public static class ReimsIpad {
         uint size = 8;
         if (CM_Locate_DevNodeW(out uint node, id, 0) != 0) return 0;
         if (CM_Get_DevNode_PropertyW(node, ref key, out uint type, out long value, ref size, 0) != 0 ||
-            type != 0x10 || size != 8) throw new ApplicationException("Windows could not read the iPad arrival time.");
+            type != 0x10 || size != 8) throw new ApplicationException("Windows could not read the USB device arrival time.");
         return value;
     }
     public static uint SetFilters(string id, uint property, byte[] data) {
@@ -87,15 +97,15 @@ public static class ReimsIpad {
     static string[] StringListProperty(string id, PropertyKey key, bool allowAbsent) {
         uint rc = CM_Locate_DevNodeW(out uint node, id, 0);
         if (rc == 0x0d) return null;
-        if (rc != 0) throw new ApplicationException("Windows could not query the iPad device node.");
+        if (rc != 0) throw new ApplicationException("Windows could not query the USB device node.");
         uint size = 0;
         rc = ReadProperty(node, ref key, out uint type, null, ref size, 0);
         if (allowAbsent && rc == 0x25) return Array.Empty<string>(); // CR_NO_SUCH_VALUE
         if (rc != 0x1a || size == 0 || size > 65536 || (size & 1) != 0)
-            throw new ApplicationException("Could not read the iPad device properties.");
+            throw new ApplicationException("Could not read the USB device properties.");
         var bytes = new byte[size];
         if (ReadProperty(node, ref key, out type, bytes, ref size, 0) != 0 || type != 0x2012)
-            throw new ApplicationException("Unexpected iPad device property type.");
+            throw new ApplicationException("Unexpected USB device property type.");
         return System.Text.Encoding.Unicode.GetString(bytes, 0, (int)size).Split(new char[]{'\0'}, StringSplitOptions.RemoveEmptyEntries);
     }
     public static string[] Filters(string id) {
@@ -139,15 +149,15 @@ function Open-SessionPipe($Owner, [string]$Token) {
     if ($Owner.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or $Owner.HasExited) {
         Refuse 'The requesting process left this Windows session.'
     }
-    $logon = [ReimsIpad]::LogonSid($Owner).Value
+    $logon = [ReimsUsb]::LogonSid($Owner).Value
     $security = [IO.Pipes.PipeSecurity]::new()
     # The client requests GENERIC_READ | GENERIC_WRITE. The logon SID identifies its session,
     # and both endpoints verify the other's process ID. Create at the caller's integrity level.
     $security.SetSecurityDescriptorSddlForm("D:P(D;;GA;;;NU)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGW;;;$logon)")
     $options = [IO.Pipes.PipeOptions]::Asynchronous
     if ('FirstPipeInstance' -in [IO.Pipes.PipeOptions].GetEnumNames()) { $options = $options -bor [IO.Pipes.PipeOptions]::FirstPipeInstance }
-    [ReimsIpad]::CreateAsOwner($Owner, {
-        [IO.Pipes.NamedPipeServerStreamAcl]::Create("reims-ipad-$Token", 'InOut', 1, 'Byte', $options, 256, 4096, $security)
+    [ReimsUsb]::CreateAsOwner($Owner, {
+        [IO.Pipes.NamedPipeServerStreamAcl]::Create("reims-usb-$Token", 'InOut', 1, 'Byte', $options, 256, 4096, $security)
     })
 }
 
@@ -156,6 +166,32 @@ function Send-Status($Pipe, [string]$State, $Fields = @{}) {
     $line = (ConvertTo-Json -InputObject $Fields -Compress) + [char]10
     $data = [Text.Encoding]::UTF8.GetBytes($line)
     $Pipe.Write($data, 0, $data.Length)
+}
+
+function Read-DeviceSelection($Pipe, $Owner, [int]$TimeoutSeconds = 45) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $line = [Collections.Generic.List[byte]]::new()
+    $buffer = [byte[]]::new(1)
+    while ($line.Count -le 256) {
+        if ($Owner.HasExited -or $clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            Refuse 'The USB helper did not select a device in time.'
+        }
+        $read = $Pipe.ReadAsync($buffer, 0, 1)
+        while (-not $read.Wait(250)) {
+            if ($Owner.HasExited -or $clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                Refuse 'The USB helper did not select a device in time.'
+            }
+        }
+        if ($read.Result -ne 1) { Refuse 'The USB helper disconnected before selecting a device.' }
+        if ($buffer[0] -eq 10) {
+            $id = [Text.Encoding]::ASCII.GetString($line.ToArray())
+            if ($id -notmatch $script:idPattern) { Refuse 'Select a USB composite parent device.' }
+            return $id
+        }
+        if ($buffer[0] -lt 32 -or $buffer[0] -gt 126) { Refuse 'Invalid USB device selection.' }
+        $line.Add($buffer[0])
+    }
+    Refuse 'The USB device selection is too long.'
 }
 
 function Wait-Signal($Pipe, $Owner, [char]$Expected, [string]$DeviceId = '', [long]$Arrival = 0, [int]$ActiveTimeoutSeconds = $script:activeTimeoutSeconds) {
@@ -167,18 +203,18 @@ function Wait-Signal($Pipe, $Owner, [char]$Expected, [string]$DeviceId = '', [lo
     while (-not $read.Wait(250)) {
         if ($Owner.HasExited) { return 'R' }
         if ($DeviceId) {
-            if ($clock.Elapsed.TotalSeconds -ge $ActiveTimeoutSeconds) { return 'R' }
+            if ($ActiveTimeoutSeconds -ge 0 -and $clock.Elapsed.TotalSeconds -ge $ActiveTimeoutSeconds) { return 'R' }
             # Apple's requested mode switch re-enumerates once. Monitor subsequent arrivals,
             # including a rapid unplug/replug between two polls.
-            $now = [ReimsIpad]::Arrival($DeviceId)
+            $now = [ReimsUsb]::Arrival($DeviceId)
             if ($now -ne 0) {
                 if ($arrival -ne $now) {
-                    if ($switched -or $clock.Elapsed.TotalSeconds -gt 20) { return 'R' }
+                    if ($switched -or $clock.Elapsed.TotalSeconds -gt 60) { return 'R' }
                     $switched = $true
                     $arrival = $now
                 }
                 $lastPresent = $clock.Elapsed
-            } elseif (($clock.Elapsed - $lastPresent).TotalSeconds -ge 5) { return 'R' }
+            } elseif (($clock.Elapsed - $lastPresent).TotalSeconds -ge 30) { return 'R' }
         } elseif ($clock.Elapsed.TotalSeconds -ge 60) { Refuse 'The USB helper timed out during preparation.' }
     }
     if ($read.Result -eq 0 -or $Owner.HasExited -or $buffer[0] -eq [byte][char]'R') { return 'R' }
@@ -208,32 +244,32 @@ function Test-SameValue($A, $B) {
 
 function Read-DeviceValue($Journal, $Name) {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$script:control\Enum\$($Journal.Id)")
-    if (-not $key) { Refuse 'The original device registry key is missing. Reconnect the same iPad and retry.' }
+    if (-not $key) { Refuse 'The original device registry key is missing. Reconnect the same USB device and retry.' }
     try { Read-KeyValue $key $Name } finally { $key.Dispose() }
 }
 
 function Write-KeyValue($Key, $Name, $Setting) {
     if ($Setting.Kind -eq 'Absent') { $Key.DeleteValue($Name, $false); return }
-    if ($Setting.Kind -ne 'MultiString') { Refuse 'Invalid iPad upper filter type.' }
+    if ($Setting.Kind -ne 'MultiString') { Refuse 'Invalid USB upper filter type.' }
     $Key.SetValue($Name, [string[]]$Setting.Value, [Microsoft.Win32.RegistryValueKind]::MultiString)
 }
 
 function Write-DeviceValue($Journal, $Name, $Setting) {
-    if ($Name -cne 'UpperFilters') { Refuse 'The probe may change only the selected iPad upper filters.' }
+    if ($Name -cne 'UpperFilters') { Refuse 'The probe may change only the selected USB device upper filters.' }
     [byte[]]$data = $null
     if ($Setting.Kind -ne 'Absent') {
         $data = [Text.Encoding]::Unicode.GetBytes(($Setting.Value -join [char]0) + [char]0 + [char]0)
     }
-    $rc = [ReimsIpad]::SetFilters($Journal.Id, 0x12, $data)
+    $rc = [ReimsUsb]::SetFilters($Journal.Id, 0x12, $data)
     $alreadyAbsent = $rc -eq 0x25 -and $Setting.Kind -eq 'Absent'
-    if ($rc -ne 0 -and -not $alreadyAbsent -and [ReimsIpad]::Present($Journal.Id)) { Refuse "Windows rejected the iPad upper filter change ($rc)." }
+    if ($rc -ne 0 -and -not $alreadyAbsent -and [ReimsUsb]::Present($Journal.Id)) { Refuse "Windows rejected the USB upper filter change ($rc)." }
     # Some stacks retain the raw value after Configuration Manager removes a PnP property.
     # Read it back. Open for writing only if an explicit raw restore is still necessary.
     if (-not (Test-SameValue (Read-DeviceValue $Journal $Name) $Setting)) {
         $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$script:control\Enum\$($Journal.Id)", $true)
         try { Write-KeyValue $key $Name $Setting; $key.Flush() } finally { if ($key) { $key.Dispose() } }
     }
-    if (-not (Test-SameValue (Read-DeviceValue $Journal $Name) $Setting)) { Refuse "Windows did not retain the iPad $Name value." }
+    if (-not (Test-SameValue (Read-DeviceValue $Journal $Name) $Setting)) { Refuse "Windows did not retain the USB device $Name value." }
 }
 
 function Get-SettingsPlan($Journal) {
@@ -243,37 +279,78 @@ function Get-SettingsPlan($Journal) {
 
 function Set-ProbeFilter($Journal) {
     $actual = Read-DeviceValue $Journal 'UpperFilters'
-    if (-not (Test-SameValue $actual $Journal.Original.UpperFilters)) { Refuse 'The iPad upper filters changed outside this session.' }
+    if (-not (Test-SameValue $actual $Journal.Original.UpperFilters)) { Refuse 'The USB device upper filters changed outside this session.' }
     $target = Get-SettingsPlan $Journal
     Write-DeviceValue $Journal 'UpperFilters' $target.UpperFilters
 }
 
-function Assert-DeviceIdentity($Journal) {
-    if ($Journal.Id -notmatch $script:idPattern -or $Journal.Driver -notmatch $script:driverPattern) {
-        Refuse 'Unexpected iPad instance or driver key.'
-    }
-    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$script:control\Enum\$($Journal.Id)")
-    if (-not $key) { Refuse 'Reconnect the original iPad so its saved driver settings can be restored.' }
+function Test-ParentHardwareId([string]$Id, [string]$HardwareId) {
+    if ($Id -notmatch $script:idPattern -or $HardwareId -notmatch $script:hardwarePattern) { return $false }
+    $parent = $Id.Substring(0, $Id.LastIndexOf('\'))
+    return $HardwareId.StartsWith("$parent&REV_", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Read-DeviceIdentity([string]$Id) {
+    if ($Id -notmatch $script:idPattern) { return }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$script:control\Enum\$Id")
+    if (-not $key) { return }
     try {
-        if ($key.GetValue('HardwareID') -notcontains $script:hardwareId -or
-            $key.GetValue('Service') -ne 'usbccgp' -or $key.GetValue('Driver') -ne $Journal.Driver) {
-            Refuse 'The iPad or its Windows driver no longer matches the saved device.'
-        }
+        $driver = $key.GetValue('Driver')
+        if ($key.GetValue('Service') -ne 'usbccgp' -or $driver -notmatch $script:driverPattern) { return }
+        $hardwareIds = @($key.GetValue('HardwareID') | Where-Object { Test-ParentHardwareId $Id $_ } | Sort-Object -Unique)
+        if ($hardwareIds.Count -ne 1) { return }
+        return @{ HardwareId = $hardwareIds[0].ToUpperInvariant(); Driver = $driver }
     } finally { $key.Dispose() }
 }
 
-function Get-SelectedDevice {
-    $parents = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -Match '^USB\\VID_05AC&PID_12AB\\')
-    if ($parents.Count -ne 1 -or $parents[0].Status -ne 'OK') { Refuse 'Connect one supported iPad Air M3 to Windows.' }
-    $id = $parents[0].InstanceId
-    if ($id -notmatch $script:idPattern) { Refuse 'Unsupported iPad device identity.' }
+function Get-JournalHardwareId($Journal) {
+    if ($Journal.Version -eq 1) {
+        if ($Journal.Driver -match $script:legacyDriverPattern -and (Test-ParentHardwareId $Journal.Id $script:legacyHardwareId)) {
+            return $script:legacyHardwareId
+        }
+    } elseif ($Journal.Version -eq 2 -and (Test-ParentHardwareId $Journal.Id $Journal.HardwareId)) {
+        return $Journal.HardwareId
+    }
+}
+
+function Assert-DeviceIdentity($Journal) {
+    $expected = Get-JournalHardwareId $Journal
+    $identity = Read-DeviceIdentity $Journal.Id
+    if (-not $expected -or -not $identity -or $identity.HardwareId -ne $expected -or $identity.Driver -ne $Journal.Driver) {
+        Refuse 'The USB device or its Windows driver no longer matches the saved device.'
+    }
+}
+
+function Get-UsbCandidate($Device) {
+    $id = $Device.InstanceId
+    if ($Device.Status -ne 'OK') { return }
+    $identity = Read-DeviceIdentity $id
+    if (-not $identity) { return }
     $props = Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Parent, DEVPKEY_Device_Address, DEVPKEY_Device_Driver
     $hub = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Parent').Data
     $port = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Address').Data
     $driver = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Driver').Data
-    if (-not $hub -or $port -lt 1 -or $port -gt 255) { Refuse 'Windows did not identify the iPad USB hub and port.' }
-    $selected = @{ Id = $id; Hub = $hub; Port = [int]$port; Driver = $driver }
-    Assert-DeviceIdentity $selected
+    if (-not $hub -or $port -lt 1 -or $port -gt 255 -or $driver -ne $identity.Driver) { return }
+    $name = if ($Device.FriendlyName) { $Device.FriendlyName } else { 'USB composite device' }
+    return @{ Id = $id; Name = $name; Hub = $hub; Port = [int]$port; Driver = $driver; HardwareId = $identity.HardwareId }
+}
+
+function Get-UsbDeviceList {
+    $devices = @(foreach ($device in (Get-PnpDevice -PresentOnly)) {
+        try { $candidate = Get-UsbCandidate $device } catch { continue }
+        if ($candidate) {
+            [ordered]@{ id = $candidate.Id; name = $candidate.Name; hardware_id = $candidate.HardwareId; hub_instance = $candidate.Hub; hub_port = $candidate.Port }
+        }
+    })
+    ConvertTo-Json -InputObject $devices -Compress
+}
+
+function Get-SelectedDevice([string]$Id) {
+    if ($Id -notmatch $script:idPattern) { Refuse 'Select a USB composite parent device.' }
+    $parents = @(Get-PnpDevice -PresentOnly -InstanceId $Id -ErrorAction SilentlyContinue | Where-Object InstanceId -EQ $Id)
+    if ($parents.Count -ne 1 -or -not ($selected = Get-UsbCandidate $parents[0])) {
+        Refuse 'The selected USB device is unavailable or does not use the Windows composite driver.'
+    }
     $shared = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\usbipd-win\Devices')
     if ($shared) {
         try {
@@ -281,7 +358,7 @@ function Get-SelectedDevice {
                 $device = $shared.OpenSubKey($name)
                 if (-not $device) { continue }
                 try {
-                    if ($device.GetValue('InstanceId') -eq $id) { Refuse 'Unshare this iPad in usbipd-win before using it here.' }
+                    if ($device.GetValue('InstanceId') -eq $selected.Id) { Refuse 'Unshare this device in usbipd-win before using it here.' }
                 } finally { $device.Dispose() }
             }
         } finally { $shared.Dispose() }
@@ -297,7 +374,6 @@ function Assert-NoOtherReference($Key, [int]$Depth, $Journal, [string]$Path = ''
         foreach ($name in 'Service', 'UpperFilters', 'LowerFilters') {
             if ($Key.GetValue($name) -contains 'libusb0') { Refuse 'Another Windows device or class uses libusb0.' }
         }
-        if ($Key.GetValue('Driver') -eq $Journal.Driver) { Refuse 'Another device uses the iPad driver software key.' }
         return
     }
     foreach ($name in $Key.GetSubKeyNames()) {
@@ -333,43 +409,43 @@ function Invoke-SystemTool([string]$Name, [string[]]$Arguments, [int[]]$Allowed 
     } finally { $process.Dispose() }
 }
 
-function Get-DeviceArrival($Journal) { [ReimsIpad]::Arrival($Journal.Id) }
-function Test-DevicePresent($Journal) { [ReimsIpad]::Present($Journal.Id) }
-function Test-DeviceStarted($Journal) { [ReimsIpad]::Started($Journal.Id) }
-function Get-EffectiveStack($Journal) { [ReimsIpad]::Stack($Journal.Id) }
+function Get-DeviceArrival($Journal) { [ReimsUsb]::Arrival($Journal.Id) }
+function Test-DevicePresent($Journal) { [ReimsUsb]::Present($Journal.Id) }
+function Test-DeviceStarted($Journal) { [ReimsUsb]::Started($Journal.Id) }
+function Get-EffectiveStack($Journal) { [ReimsUsb]::Stack($Journal.Id) }
 
 function Assert-SameDevice($Expected, $Current) {
-    if ($Current.Id -ne $Expected.Id -or $Current.Driver -ne $Expected.Driver -or
+    if ($Current.Id -ne $Expected.Id -or $Current.HardwareId -ne $Expected.HardwareId -or $Current.Driver -ne $Expected.Driver -or
         $Current.Hub -ne $Expected.Hub -or $Current.Port -ne $Expected.Port) {
-        Refuse 'Reconnect the same iPad to its original USB port.'
+        Refuse 'Reconnect the same device to its original USB port.'
     }
 }
 
 function Wait-ForReplug($Pipe, $Owner, $Journal, [long]$Before, [int]$TimeoutSeconds = $script:replugTimeoutSeconds) {
-    if ($Before -eq 0) { Refuse 'The selected iPad disconnected before filter preparation.' }
+    if ($Before -eq 0) { Refuse 'The selected USB device disconnected before filter preparation.' }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $left = $false
     while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         if ($Owner.HasExited) { return $false }
-        if ([ReimsIpad]::HasPipeInput($Pipe)) {
+        if ([ReimsUsb]::HasPipeInput($Pipe)) {
             if ($Pipe.ReadByte() -eq [byte][char]'R') { return $false }
-            Refuse 'Unexpected USB helper request while waiting for the iPad to be replugged.'
+            Refuse 'Unexpected USB helper request while waiting for the USB device to be replugged.'
         }
         $arrival = Get-DeviceArrival $Journal
         if ($arrival -eq 0) {
             $left = $true
         } elseif ($left -and $arrival -ne $Before -and (Test-DeviceStarted $Journal)) {
-            Assert-SameDevice $Journal (Get-SelectedDevice)
+            Assert-SameDevice $Journal (Get-SelectedDevice $Journal.Id)
             Assert-FilterStack $Journal (Get-SettingsPlan $Journal)
             $stack = @(Get-EffectiveStack $Journal)
             if ($stack -notcontains '\Driver\libusb0' -or $stack -notcontains '\Driver\usbccgp') {
-                Refuse 'Windows did not attach the temporary filter to the replugged iPad.'
+                Refuse 'Windows did not attach the temporary filter to the replugged USB device.'
             }
             return $true
         }
         Start-Sleep -Milliseconds 250
     }
-    Refuse 'Timed out waiting for the iPad to be unplugged and reconnected to its original USB port.'
+    Refuse 'Timed out waiting for the USB device to be unplugged and reconnected to its original USB port.'
 }
 
 function Wait-ForFilterRelease($Journal, [scriptblock]$NotifyUnplug, [int]$TimeoutSeconds = $script:unplugTimeoutSeconds) {
@@ -380,20 +456,20 @@ function Wait-ForFilterRelease($Journal, [scriptblock]$NotifyUnplug, [int]$Timeo
     if ($NotifyUnplug) { & $NotifyUnplug }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (Test-DevicePresent $Journal) {
-        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Refuse 'Timed out waiting for the iPad to be unplugged. The driver recovery record was kept.' }
+        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Refuse 'Timed out waiting for the USB device to be unplugged. The driver recovery record was kept.' }
         Start-Sleep -Milliseconds 250
     }
 }
 
 function Assert-FilterStack($Journal, $Expected, [switch]$AllowAbsent) {
-    $actual = [ReimsIpad]::Filters($Journal.Id)
+    $actual = [ReimsUsb]::Filters($Journal.Id)
     if ($null -eq $actual) {
-        if ($AllowAbsent -and -not [ReimsIpad]::Present($Journal.Id)) { return }
-        Refuse 'The selected iPad disconnected during its Windows driver change.'
+        if ($AllowAbsent -and -not [ReimsUsb]::Present($Journal.Id)) { return }
+        Refuse 'The selected USB device disconnected during its Windows driver change.'
     }
     $wanted = [string[]]@($Expected.UpperFilters.Value | Where-Object { $null -ne $_ })
     if (-not (Test-SameValue @{ Kind = 'MultiString'; Value = $actual } @{ Kind = 'MultiString'; Value = $wanted })) {
-        Refuse 'The active Windows upper filters differ from the requested iPad filters.'
+        Refuse 'The active Windows upper filters differ from the requested USB device filters.'
     }
 }
 
@@ -497,8 +573,8 @@ function Read-Journal {
     try { $saved = $key.GetValue('Session') } finally { $key.Dispose() }
     if ($null -ne $saved) {
         $journal = [Management.Automation.PSSerializer]::Deserialize($saved)
-        if ($journal.Version -ne 1 -or $journal.Stage -notin 'prepared', 'device', 'restored' -or
-            $journal.Id -notmatch $script:idPattern -or $journal.Driver -notmatch $script:driverPattern -or
+        if ($journal.Stage -notin 'prepared', 'device', 'restored' -or
+            -not (Get-JournalHardwareId $journal) -or $journal.Driver -notmatch $script:driverPattern -or
             -not $journal.Hub -or $journal.Port -lt 1 -or $journal.Port -gt 255 -or
             $journal.Cookie -cnotmatch '\A[a-f0-9]{32}\z' -or $journal.Original.Count -ne $script:settings.Count) {
             Refuse 'The Windows driver recovery record has an unexpected format.'
@@ -546,15 +622,16 @@ function New-Journal($Selected) {
     }
     Assert-ExclusiveUse $Selected
     $journal = @{
-        Version = 1; Cookie = [guid]::NewGuid().ToString('N'); Stage = 'prepared'
-        Id = $Selected.Id; Driver = $Selected.Driver; Hub = $Selected.Hub; Port = $Selected.Port; Original = [ordered]@{}
+        Version = 2; Cookie = [guid]::NewGuid().ToString('N'); Stage = 'prepared'
+        Id = $Selected.Id; HardwareId = $Selected.HardwareId; Driver = $Selected.Driver
+        Hub = $Selected.Hub; Port = $Selected.Port; Original = [ordered]@{}
     }
     if ([IO.File]::Exists((Get-ImageFile $journal))) { Refuse 'The temporary driver image already exists.' }
     foreach ($name in $script:settings) { $journal.Original[$name] = Read-DeviceValue $journal $name }
     $lower = Read-DeviceValue $journal 'LowerFilters'
     if ($journal.Original.UpperFilters.Kind -notin 'Absent', 'MultiString' -or
         $journal.Original.UpperFilters.Value -contains 'libusb0' -or $lower.Value -contains 'libusb0') {
-        Refuse 'The iPad has an unsupported Windows filter configuration.'
+        Refuse 'The USB device has an unsupported Windows filter configuration.'
     }
     return $journal
 }
@@ -568,12 +645,12 @@ function Restore-Transaction($Journal, [scriptblock]$NotifyUnplug) {
             $actual = Read-DeviceValue $Journal $name
             if (Test-SameValue $actual $Journal.Original[$name]) { continue }
             if (-not (Test-SameValue $actual $probe[$name])) {
-                Refuse "The iPad $name value changed outside this session. The recovery record was kept."
+                Refuse "The USB device $name value changed outside this session. The recovery record was kept."
             }
             Write-DeviceValue $Journal $name $Journal.Original[$name]
         }
         foreach ($name in $script:settings) {
-            if (-not (Test-SameValue (Read-DeviceValue $Journal $name) $Journal.Original[$name])) { Refuse "The iPad $name value was not restored." }
+            if (-not (Test-SameValue (Read-DeviceValue $Journal $name) $Journal.Original[$name])) { Refuse "The USB device $name value was not restored." }
         }
         Assert-FilterStack $Journal $Journal.Original -AllowAbsent
         Wait-ForFilterRelease $Journal $NotifyUnplug
@@ -607,6 +684,8 @@ function Invoke-DriverSession {
     $pipe = $null
     $mutex = $null
     $locked = $false
+    $communityMutex = $null
+    $communityLocked = $false
     $trustedPeer = $false
     $recoveryPending = $false
     $journal = $null
@@ -615,7 +694,7 @@ function Invoke-DriverSession {
         if ($trustedPeer) {
             try { Send-Status $pipe 'unplug' @{ timeout_seconds = $script:unplugTimeoutSeconds }; return } catch {}
         }
-        [Console]::Error.WriteLine('Unplug the iPad now to release the temporary driver.')
+        [Console]::Error.WriteLine('Unplug the USB device now to release the temporary driver.')
     }
     try {
         if (-not $Recover) {
@@ -626,39 +705,45 @@ function Invoke-DriverSession {
             while (-not $connected.Wait(250)) {
                 if ($owner.HasExited -or $clock.Elapsed.TotalSeconds -ge 45) { Refuse 'The requesting USB helper did not connect.' }
             }
-            $trustedPeer = [ReimsIpad]::IsClient($pipe, $OwnerPid) -and -not $owner.HasExited
+            $trustedPeer = [ReimsUsb]::IsClient($pipe, $OwnerPid) -and -not $owner.HasExited
             if (-not $trustedPeer) { Refuse 'The connected process is not the requesting USB helper.' }
+            $selectedId = Read-DeviceSelection $pipe $owner
         }
         $security = [Security.AccessControl.MutexSecurity]::new()
         $security.SetSecurityDescriptorSddlForm('D:P(A;;GA;;;BA)(A;;GA;;;SY)')
         $created = $false
         $mutex = [Threading.MutexAcl]::Create($false, 'Global\Reims.WindowsIpad.DriverSession', [ref]$created, $security)
-        try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
-        if (-not $locked) { Refuse 'Another Windows iPad driver session is active.' }
+        Lock-DriverMutex $mutex 'Another Windows USB driver session is active.'
+        $locked = $true
+        # The community controller uses this same mutex to protect libusb0.
+        $communityMutex = [Threading.Mutex]::new($false, 'Global\ReimsGoIPhoneUsb')
+        Lock-DriverMutex $communityMutex 'A community USB passthrough session is active. Release it first.'
+        $communityLocked = $true
         Assert-NoOriginalRecovery
         $recoveryPending = $true
         $stale = Read-Journal
         if ($stale) {
-            if (-not $Recover) { Refuse 'An iPad Air M3 driver recovery is pending. Unplug the iPad and run this helper with -Recover.' }
+            if (-not $Recover) { Refuse 'A USB driver recovery is pending. Unplug the device and run this helper with -Recover.' }
             Restore-Transaction $stale $notifyUnplug
         }
         $recoveryPending = $false
         if (-not $Recover) {
             $bytes = Read-DriverBytes $DriverDir
-            $device = Get-SelectedDevice
-            Send-Status $pipe 'selected' @{ instance_id = $device.Id; hub_instance = $device.Hub; hub_port = $device.Port }
+            $device = Get-SelectedDevice $selectedId
+            Send-Status $pipe 'selected' @{ instance_id = $device.Id; hardware_id = $device.HardwareId; hub_instance = $device.Hub; hub_port = $device.Port }
             if ((Wait-Signal $pipe $owner 'B') -eq 'B') {
-                Assert-SameDevice $device (Get-SelectedDevice)
+                Assert-SameDevice $device (Get-SelectedDevice $device.Id)
                 $before = Get-DeviceArrival $device
-                if ($before -eq 0) { Refuse 'The selected iPad disconnected before filter preparation.' }
+                if ($before -eq 0) { Refuse 'The selected USB device disconnected before filter preparation.' }
                 $baselineStack = @(Get-EffectiveStack $device)
                 if ($baselineStack -notcontains '\Driver\usbccgp' -or $baselineStack -contains '\Driver\libusb0') {
-                    Refuse 'The iPad does not have its expected Windows device stack.'
+                    Refuse 'The USB device does not have its expected Windows device stack.'
                 }
                 $prepared = New-Journal $device
                 Save-Journal $prepared
                 $journal = $prepared
                 Install-Filter $journal $bytes
+                Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
                 $journal.Stage = 'device'
                 Save-Journal $journal
                 Set-ProbeFilter $journal
@@ -666,10 +751,12 @@ function Invoke-DriverSession {
                 if (Wait-ForReplug $pipe $owner $journal $before) {
                     Send-Status $pipe 'probe'
                     if ((Wait-Signal $pipe $owner 'P') -eq 'P') {
-                        Assert-SameDevice $journal (Get-SelectedDevice)
+                        Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
                         $arrival = Get-DeviceArrival $journal
-                        Send-Status $pipe 'switch' @{ timeout_seconds = $script:activeTimeoutSeconds }
-                        $null = Wait-Signal $pipe $owner 'R' $journal.Id $arrival
+                        # Managed sessions end on release, process exit or device loss.
+                        $activeTimeout = if ($ManagedSession) { -1 } else { $script:activeTimeoutSeconds }
+                        Send-Status $pipe 'switch' @{ timeout_seconds = $activeTimeout }
+                        $null = Wait-Signal $pipe $owner 'R' $journal.Id $arrival -ActiveTimeoutSeconds $activeTimeout
                     }
                 }
             }
@@ -685,10 +772,12 @@ function Invoke-DriverSession {
             if ($trustedPeer -and -not $recoveryPending) { try { Send-Status $pipe 'restored' } catch {} }
         } catch {
             $result = 1
-            $message = 'iPad recovery is pending. Reconnect the same iPad and run -Recover. ' + (Get-PublicMessage $_)
+            $message = 'USB driver recovery is pending. Reconnect the same device and run -Recover. ' + (Get-PublicMessage $_)
             if ($trustedPeer) { try { Send-Status $pipe 'error' @{ message = $message } } catch {} }
             else { [Console]::Error.WriteLine($message) }
         } finally {
+            if ($communityLocked) { $communityMutex.ReleaseMutex() }
+            if ($communityMutex) { $communityMutex.Dispose() }
             if ($locked) { $mutex.ReleaseMutex() }
             if ($mutex) { $mutex.Dispose() }
             if ($pipe) { $pipe.Dispose() }
@@ -699,6 +788,9 @@ function Invoke-DriverSession {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    try { exit (Invoke-DriverSession) }
+    try {
+        if ($ListDevices) { Get-UsbDeviceList; exit 0 }
+        exit (Invoke-DriverSession)
+    }
     catch { [Console]::Error.WriteLine((Get-PublicMessage $_)); exit 1 }
 }

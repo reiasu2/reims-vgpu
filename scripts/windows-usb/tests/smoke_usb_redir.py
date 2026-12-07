@@ -1,4 +1,4 @@
-"""Exercise the Air M3 frontend against QEMU with a synthetic USB device."""
+"""Exercise the Windows USB helper against QEMU with a synthetic USB device."""
 import argparse
 from contextlib import suppress
 import os
@@ -71,11 +71,12 @@ def check(qemu, firmware, relay, env, accelerator):
                     sleep(0.1)
                 selected = []
 
-                def accept_guest(guest, _directory):
+                def accept_guest(guest, _directory, _device, _state):
                     selected.append(guest)
                     return True
 
-                with patch("attach.run", side_effect=accept_guest):
+                with patch("attach.list_devices", return_value=[{"id": "FIXTURE"}]), \
+                        patch("attach.run", side_effect=accept_guest):
                     if main(["--vm-dir", str(root), "--driver-dir", str(root), "--relay", str(relay)]) != 0:
                         raise RuntimeError("The helper could not open the running guest's QMP path")
                 guest = selected[0]
@@ -101,9 +102,9 @@ def check(qemu, firmware, relay, env, accelerator):
                 if not (fixture.announced.is_set() and proven.is_set()):
                     raise RuntimeError("The forwarder did not negotiate or the guest monitor stayed busy")
                 with guest.monitor() as qmp:
-                    if any(item["name"].startswith("ipad-") for item in qmp.call("qom-list", path="/machine/peripheral")):
+                    if any(item["name"].startswith("usb-") for item in qmp.call("qom-list", path="/machine/peripheral")):
                         raise RuntimeError("The USB device was not removed")
-                    if any(item["label"].startswith("ipad-char-") for item in qmp.call("query-chardev")):
+                    if any(item["label"].startswith("usb-char-") for item in qmp.call("query-chardev")):
                         raise RuntimeError("The USB chardev was not removed")
                     qmp.call("quit")
                 if process.wait(timeout=6) != 0:

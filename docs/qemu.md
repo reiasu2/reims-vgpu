@@ -1357,8 +1357,8 @@ reims-ctl attaches nothing through it yet: no VM it starts has a
 `usb-redir` device. The build gets the parser from MSYS2's
 `mingw-w64-clang-x86_64-usbredir` package, and the install stops where the
 QEMU it staged lists no `usb-redir` device.
-The standalone [Windows iPad Air M3 enumeration helper](windows-ipad-air-m3.md)
-uses this device in a running x86-64 macOS guest.
+The standalone [Windows USB forwarding helper](windows-usb.md) uses this
+device in a running x86-64 macOS guest.
 
 With `REIMS_INSTALL_SKIP_HOST_CHECKS=1` in its environment, install.ps1
 skips the hypervisor platform's step, its check and its turning on, and

@@ -1,4 +1,4 @@
-"""Host end of the usbredir 0.7 protocol for the iPad's development interfaces."""
+"""Host end of the usbredir 0.7 protocol for a selected USB device."""
 
 from concurrent.futures import ThreadPoolExecutor
 from enum import IntEnum
@@ -115,8 +115,8 @@ class Session:
             endpoint, = struct.unpack("B", body)
             self.interrupt(op, seq, endpoint)
         elif op == Op.RESET:
-            # Cycling this iPad's physical port loses configuration 5. Drop
-            # queued endpoint I/O; the guest will select the USB settings again.
+            # Keep the filtered device online. Drop queued endpoint I/O
+            # while the guest selects its USB settings again.
             self.cancel_all()
         else:
             raise ValueError(f"unsupported usbredir packet {op}")
@@ -160,7 +160,7 @@ class Session:
         elif op == Op.BULK:
             length = fields[2] | fields[4] << 16
             if fields[3]:
-                raise ValueError("bulk streams are unavailable on this iPad")
+                raise ValueError("bulk streams are unavailable")
             setup = None
         else:
             length = fields[2]
@@ -238,7 +238,7 @@ class Session:
                         self.send(Op.INTERRUPT_STATUS, 0, bytes((3, address)))
                     except OSError:
                         self.closed.set()
-        thread = Thread(target=read, name=f"iPad interrupt {address:02x}")
+        thread = Thread(target=read, name=f"USB interrupt {address:02x}")
         self.send(Op.INTERRUPT_STATUS, seq, bytes((0, address)))
         thread.start()
         self.interrupts[address] = stop, thread

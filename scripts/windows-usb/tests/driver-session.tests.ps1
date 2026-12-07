@@ -17,6 +17,45 @@ function Expect-Failure([scriptblock]$Action, [string]$Pattern) {
     Assert ($message -like $Pattern) "Expected failure '$Pattern', got '$message'"
 }
 
+# Use a private named mutex to model the two helpers without touching libusb0.
+Add-Type -TypeDefinition @'
+using System.Threading;
+public static class ReimsUsbMutexFixture {
+    public static Thread Hold(Mutex mutex, ManualResetEvent ready, ManualResetEvent finish) {
+        var thread = new Thread(() => {
+            mutex.WaitOne();
+            ready.Set();
+            if (!finish.WaitOne(10000)) return;
+            mutex.ReleaseMutex();
+        });
+        thread.IsBackground = true;
+        thread.Start();
+        return thread;
+    }
+}
+'@
+$lockName = 'Local\ReimsUsbFixture-' + [guid]::NewGuid().ToString('N')
+$peerLock = [Threading.Mutex]::new($false, $lockName)
+$ourLock = [Threading.Mutex]::new($false, $lockName)
+$lockReady = [Threading.ManualResetEvent]::new($false)
+$lockFinish = [Threading.ManualResetEvent]::new($false)
+$lockThread = [ReimsUsbMutexFixture]::Hold($peerLock, $lockReady, $lockFinish)
+try {
+    Assert ($lockReady.WaitOne(2000)) 'peer lock setup did not finish'
+    Expect-Failure { Lock-DriverMutex $ourLock 'The shared USB driver lock is busy.' } '*shared USB driver lock is busy*'
+    [void]$lockFinish.Set()
+    Assert ($lockThread.Join(2000)) 'peer did not release the named lock'
+    Lock-DriverMutex $ourLock 'The shared USB driver lock is busy.'
+    $ourLock.ReleaseMutex()
+} finally {
+    [void]$lockFinish.Set()
+    [void]$lockThread.Join(2000)
+    $lockFinish.Dispose()
+    $lockReady.Dispose()
+    $ourLock.Dispose()
+    $peerLock.Dispose()
+}
+
 $originals = [ordered]@{
     UpperFilters = @{ Kind = 'MultiString'; Value = @('existing-upper') }
     LowerFilters = @{ Kind = 'MultiString'; Value = @('first', 'AppleLowerFilter', 'last') }
@@ -25,12 +64,18 @@ $originals = [ordered]@{
     EnumeratorClass = @{ Kind = 'Binary'; Value = @(12, 0, 255) }
 }
 $journal = @{
-    Version = 1; Cookie = ('a' * 32); Stage = 'device'
-    Id = 'USB\VID_05AC&PID_12AB\FIXTURE'; Driver = '{88bae032-5a81-49f0-bc3d-a4ff138216d6}\0001'
+    Version = 2; Cookie = ('a' * 32); Stage = 'device'
+    Id = 'USB\VID_1209&PID_0001\COMPOSITE-FIXTURE'; HardwareId = 'USB\VID_1209&PID_0001&REV_0001'
+    Driver = '{36fc9e60-c465-11cf-8056-444553540000}\0004'
     Hub = 'USB\ROOT_HUB30\FIXTURE'; Port = 4
     Original = [ordered]@{ UpperFilters = $originals.UpperFilters }
 }
 function Copy-Object($Value) { [Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($Value, 8)) }
+$legacyJournal = Copy-Object $journal
+$legacyJournal.Version = 1
+$legacyJournal.Remove('HardwareId')
+$legacyJournal.Id = 'USB\VID_05AC&PID_12AB\FIXTURE'
+$legacyJournal.Driver = '{88bae032-5a81-49f0-bc3d-a4ff138216d6}\0001'
 
 class FixtureRegistryKey {
     [hashtable]$Values = @{}
@@ -66,12 +111,66 @@ function Test-RegistryRoundTrip {
         $snapshot = Copy-Object $journal
         $snapshot.Original.UpperFilters = $sample
         Save-Journal $snapshot
-        Assert (Test-SameValue (Read-Journal).Original.UpperFilters $sample) "journal round-trip $($sample.Kind)"
+        $restored = Read-Journal
+        Assert (Test-SameValue $restored.Original.UpperFilters $sample) "journal round-trip $($sample.Kind)"
+        Assert ($restored.HardwareId -ceq $journal.HardwareId) 'hardware identity was not persisted'
     }
+    Save-Journal $legacyJournal
+    $legacy = Read-Journal
+    Assert ((Get-JournalHardwareId $legacy) -ceq 'USB\VID_05AC&PID_12AB&REV_1503') 'legacy recovery identity'
+    $legacyImage = Get-ImagePath $legacy
+    Assert ($legacyImage -ceq "System32\drivers\reims-ipad-m3-attach-$($legacy.Cookie).sys") 'legacy recovery image path changed'
+    $fake = Copy-Object $legacyJournal
+    $fake.Id = $journal.Id
+    Save-Journal $fake
+    Expect-Failure { Read-Journal } '*unexpected format*'
     Clear-Journal
-    Assert ($null -eq (Read-Journal) -and $journalKey.Flushes -eq 3) 'journal clearance or missing flush'
+    Assert ($null -eq (Read-Journal) -and $journalKey.Flushes -eq 5) 'journal clearance or missing flush'
 }
 Test-RegistryRoundTrip
+
+function Test-ReadOnlyDeviceList {
+    $candidate = [pscustomobject]@{ InstanceId = $journal.Id; Status = 'OK'; FriendlyName = 'USB composite fixture' }
+    $other = [pscustomobject]@{ InstanceId = 'USB\VID_1209&PID_0001&MI_00\FIXTURE'; Status = 'OK' }
+    $fixtureDevices = [Collections.Generic.List[object]]::new()
+    $fixtureDevices.Add($candidate)
+    $fixtureDevices.Add($other)
+    function Get-PnpDevice([switch]$PresentOnly) { Assert $PresentOnly 'listing included disconnected devices'; return $fixtureDevices }
+    function Read-DeviceIdentity([string]$Id) {
+        if (Test-ParentHardwareId $Id $journal.HardwareId) { return @{ HardwareId = $journal.HardwareId; Driver = $journal.Driver } }
+    }
+    function Get-PnpDeviceProperty($InstanceId, $KeyName) {
+        Assert ($InstanceId -ceq $journal.Id) 'queried an unexpected USB node'
+        foreach ($name in $KeyName) {
+            $data = switch ($name) {
+                'DEVPKEY_Device_Parent' { $journal.Hub }
+                'DEVPKEY_Device_Address' { $journal.Port }
+                'DEVPKEY_Device_Driver' { $journal.Driver }
+                default { throw 'Unexpected device property.' }
+            }
+            [pscustomobject]@{ KeyName = $name; Data = $data }
+        }
+    }
+    function Save-Journal { throw 'Listing wrote a journal.' }
+    function Write-DeviceValue { throw 'Listing changed Windows device state.' }
+    function Install-Filter { throw 'Listing installed a filter.' }
+    $listing = ConvertFrom-Json -NoEnumerate (Get-UsbDeviceList)
+    Assert ($listing.Count -eq 1 -and $listing[0].id -ceq $journal.Id -and $listing[0].name -ceq $candidate.FriendlyName -and
+        $listing[0].hardware_id -ceq $journal.HardwareId -and $listing[0].hub_instance -ceq $journal.Hub -and
+        $listing[0].hub_port -eq $journal.Port) 'non-M3 composite listing or child exclusion'
+    $fixtureDevices.Clear()
+    Assert ((Get-UsbDeviceList) -ceq '[]') 'empty listing must remain a JSON array'
+}
+Test-ReadOnlyDeviceList
+
+function Test-RecoveryIdentity {
+    $identity = @{ HardwareId = 'USB\VID_05AC&PID_12AB&REV_1503'; Driver = $legacyJournal.Driver }
+    function Read-DeviceIdentity([string]$Id) { if ($Id -ceq $legacyJournal.Id) { return $identity } }
+    Assert-DeviceIdentity $legacyJournal
+    $identity.HardwareId = 'USB\VID_05AC&PID_12AB&REV_0711'
+    Expect-Failure { Assert-DeviceIdentity $legacyJournal } '*no longer matches the saved device*'
+}
+Test-RecoveryIdentity
 
 $legacyKey = [FixtureRegistryKey]::new()
 $probeKey = [FixtureRegistryKey]::new()
@@ -91,9 +190,8 @@ foreach ($key in @($legacyKey, $probeKey)) {
     Assert ($key.Values.Session -ceq 'pending') 'foreign journal was touched'
     $key.DeleteValue('Session', $false)
 }
-Assert ($script:hardwareId -ceq 'USB\VID_05AC&PID_12AB&REV_1503') 'model guard changed'
 Assert ($script:journalName -ceq 'SOFTWARE\Reims.WindowsIpadAirM3AttachLab') 'M3 attach journal must stay separate'
-Expect-Failure { Write-DeviceValue $journal 'LowerFilters' $originals.LowerFilters } '*only the selected iPad upper filters*'
+Expect-Failure { Write-DeviceValue $journal 'LowerFilters' $originals.LowerFilters } '*only the selected USB device upper filters*'
 
 # Exercise the real logon ACL, PID check and protocol without launching an elevated process.
 function Test-PrivatePipe {
@@ -101,15 +199,24 @@ function Test-PrivatePipe {
     $owner = [Diagnostics.Process]::GetCurrentProcess()
     $token = [guid]::NewGuid().ToString('N')
     $server = Open-SessionPipe $owner $token
-    $client = [IO.Pipes.NamedPipeClientStream]::new('.', "reims-ipad-$token", 'InOut', 'Asynchronous')
+    $client = [IO.Pipes.NamedPipeClientStream]::new('.', "reims-usb-$token", 'InOut', 'Asynchronous')
     try {
         $pending = $server.WaitForConnectionAsync()
         $client.Connect(2000)
-        Assert ($pending.Wait(2000) -and [ReimsIpad]::IsClient($server, $PID) -and -not [ReimsIpad]::IsClient($server, 0)) 'pipe client PID'
+        Assert ($pending.Wait(2000) -and [ReimsUsb]::IsClient($server, $PID) -and -not [ReimsUsb]::IsClient($server, 0)) 'pipe client PID'
+        $selection = [Text.Encoding]::ASCII.GetBytes($journal.Id + [char]10)
+        $client.Write($selection, 0, $selection.Length)
+        Assert ((Read-DeviceSelection $server $owner) -ceq $journal.Id) 'selected non-M3 parent on authenticated pipe'
+        $client.WriteByte(255)
+        Expect-Failure { Read-DeviceSelection $server $owner } '*Invalid USB device selection*'
+        $oversize = [Text.Encoding]::ASCII.GetBytes('x' * 257)
+        $write = $client.WriteAsync($oversize, 0, $oversize.Length)
+        Expect-Failure { Read-DeviceSelection $server $owner } '*USB device selection is too long*'
+        Assert ($write.Wait(2000)) 'oversize fixture write did not finish'
         $reader = [IO.StreamReader]::new($client)
-        Send-Status $server 'selected' @{ hub_port = 4 }
+        Send-Status $server 'selected' @{ hub_port = 4; hardware_id = $journal.HardwareId }
         $message = ConvertFrom-Json $reader.ReadLine()
-        Assert ($message.state -ceq 'selected' -and $message.hub_port -eq 4) 'pipe status'
+        Assert ($message.state -ceq 'selected' -and $message.hub_port -eq 4 -and $message.hardware_id -ceq $journal.HardwareId) 'pipe status'
         $client.WriteByte([byte][char]'B')
         Assert ((Wait-Signal $server $owner 'B') -ceq 'B') 'begin signal'
         $client.WriteByte([byte][char]'X')
@@ -125,7 +232,7 @@ function Test-ManualReplug {
     $owner = [Diagnostics.Process]::GetCurrentProcess()
     $token = [guid]::NewGuid().ToString('N')
     $server = Open-SessionPipe $owner $token
-    $client = [IO.Pipes.NamedPipeClientStream]::new('.', "reims-ipad-$token", 'InOut', 'Asynchronous')
+    $client = [IO.Pipes.NamedPipeClientStream]::new('.', "reims-usb-$token", 'InOut', 'Asynchronous')
     $arrivals = [Collections.Generic.Queue[long]]::new()
     $current = Copy-Object $journal
     $stack = [Collections.Generic.List[string]]::new()
@@ -133,7 +240,7 @@ function Test-ManualReplug {
     $stack.Add('\Driver\libusb0')
     function Get-DeviceArrival($Journal) { $arrivals.Dequeue() }
     function Test-DeviceStarted($Journal) { return $true }
-    function Get-SelectedDevice { return $current }
+    function Get-SelectedDevice([string]$Id) { Assert ($Id -ceq $journal.Id) 'replug did not recheck the chosen device'; return $current }
     function Get-EffectiveStack($Journal) { return $stack }
     function Assert-FilterStack($Journal, $Expected) {}
     try {
@@ -142,7 +249,7 @@ function Test-ManualReplug {
         Assert ($pending.Wait(2000)) 'replug fixture pipe connection'
         $client.WriteByte([byte][char]'R')
         Assert (-not (Wait-ForReplug $server $owner $journal 100)) 'replug ignored cancellation'
-        Expect-Failure { Wait-ForReplug $server $owner $journal 100 -TimeoutSeconds 0 } '*Timed out waiting for the iPad*'
+        Expect-Failure { Wait-ForReplug $server $owner $journal 100 -TimeoutSeconds 0 } '*Timed out waiting for the USB device*'
         foreach ($arrival in @(100, 0, 101)) { $arrivals.Enqueue($arrival) }
         Assert (Wait-ForReplug $server $owner $journal 100) 'valid replug did not activate'
         $client.WriteByte([byte][char]'P')
@@ -162,7 +269,7 @@ Test-ManualReplug
 $owner = [Diagnostics.Process]::GetCurrentProcess()
 $token = [guid]::NewGuid().ToString('N')
 $server = Open-SessionPipe $owner $token
-$client = [IO.Pipes.NamedPipeClientStream]::new('.', "reims-ipad-$token", 'InOut', 'Asynchronous')
+$client = [IO.Pipes.NamedPipeClientStream]::new('.', "reims-usb-$token", 'InOut', 'Asynchronous')
 try {
     $pending = $server.WaitForConnectionAsync()
     $client.Connect(2000)
@@ -243,7 +350,7 @@ Save-Journal $journal
 $defaultTimeout = $script:unplugTimeoutSeconds
 try {
     $script:unplugTimeoutSeconds = 0
-    Expect-Failure { Restore-Transaction $journal { $script:unplugs++ } } '*Timed out waiting for the iPad to be unplugged*'
+    Expect-Failure { Restore-Transaction $journal { $script:unplugs++ } } '*Timed out waiting for the USB device to be unplugged*'
 } finally { $script:unplugTimeoutSeconds = $defaultTimeout }
 Assert ((Test-SameValue $values.UpperFilters $originals.UpperFilters) -and $unplugs -eq 1) 'unplug must be requested after restoring the registry'
 Assert (-not $removed -and $saved.Stage -ceq 'device') 'timed out cleanup discarded its recovery state'
@@ -281,4 +388,4 @@ Remove-OwnedDriver $journal
 Remove-OwnedDriver $journal
 Assert ($stopped -and $deleted) 'could not replay owned removal'
 
-Write-Output 'Windows iPad Air M3 manual-replug transaction fixtures passed.'
+Write-Output 'Windows USB device transaction fixtures passed.'
