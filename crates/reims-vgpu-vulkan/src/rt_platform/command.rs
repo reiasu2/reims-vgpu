@@ -901,9 +901,7 @@ impl RtCommandBuffer {
         match self.rt.compute_command_encoder(dispatch_type) {
             Ok(encoder) => {
                 let concurrent = dispatch_type == rt::DispatchType::Concurrent;
-                let mark = self.opened();
-                let mut kept = self.kept.clone();
-                kept.6 = Some(self.device.variants.clone());
+                let (mark, kept) = (self.opened(), self.kept.clone());
                 let fills = Arc::clone(self.device.stage_fills());
                 Some(RtObj::new(RtComputeEncoder::new(
                     encoder, mark, kept, concurrent, fills,
@@ -983,7 +981,6 @@ pub struct Kept(
     Failed,
     super::copied::Used,
     super::fault::Encoded,
-    Option<super::device::VariantObserver>,
 );
 
 /// The objects a command buffer keeps ([`Kept`]), by their identity, on the fixed hasher.
@@ -1029,11 +1026,6 @@ impl Kept {
 
     /// The copies of host pages it used, to sync at its commit and completion (`super::copied`).
     pub fn copies(&self) -> &super::copied::Used {
-        // Compute encoders visit this before each command, including endEncoding. Collect
-        // completed first-use makes even when one command buffer records hundreds of dispatches.
-        if let Some(observer) = &self.6 {
-            observer.poll();
-        }
         &self.4
     }
 
@@ -1455,7 +1447,6 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                         card.returned(called + ns);
                     }
                 }
-                self.device.variants.poll();
                 if committed.is_err() {
                     if let Some(card) = &card {
                         card.refused();
@@ -1611,7 +1602,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                             kept.uses().add_made(&target.made, Use::Rendered);
                         }
                         let blocks = targets.iter().filter_map(|t| t.made.block());
-                        super::copied::store_outs(sel, blocks);
+                        super::copied::store_outs(self.device.device_id, sel, blocks);
                         render_pass_descriptor.note_copies(kept.copies());
                         for tiled in render_pass_descriptor.tiled() {
                             kept.takes().used_tiled(&tiled);

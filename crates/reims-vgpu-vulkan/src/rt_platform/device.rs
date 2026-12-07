@@ -888,12 +888,12 @@ static METRICS_HIGHEST: crate::core::sync::Mutex<[u64; HIGHEST_METRICS]> =
 /// The counters of the device the process made last ([`open`]), which [`fold_metrics`] reads,
 /// with what it folded so far of each of their metrics, in [`folded_counts`]'s order, and how
 /// many of its over-copies' kinds it read ([`note_over_copy_kinds`]).
-type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize, VariantObserver)>;
+type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize)>;
 
 #[derive(Default)]
-struct VariantHistory {
-    next: u64,
-    slowest: Option<rt::VariantMake>,
+struct VariantSamples {
+    device: usize,
+    makes: std::collections::BTreeMap<(usize, u64), rt::VariantMake>,
 }
 
 pub(super) fn wait_span(waits: u32, began: u64, first_wait: u64, ended: u64) -> Option<u64> {
@@ -901,48 +901,31 @@ pub(super) fn wait_span(waits: u32, began: u64, first_wait: u64, ended: u64) -> 
         .then(|| ended.saturating_sub(if first_wait == 0 { began } else { first_wait }))
 }
 
-impl VariantHistory {
-    fn observe(&mut self, makes: &[rt::VariantMake]) {
-        let span = |m: &rt::VariantMake| wait_span(m.waits, m.began, m.first_wait, m.ended);
-        for make in makes {
-            self.next = make.number + 1;
-            if let Some(ns) = span(make)
-                && Some(ns) > self.slowest.as_ref().and_then(span)
-            {
-                self.slowest = Some(*make);
+impl VariantSamples {
+    // follow and the session summary can only see completed makes still in rt's 256-entry
+    // ring. Retaining the slowest before eviction needs rt's variant_made writer.
+    fn collect(&mut self, recent: Vec<rt::VariantMake>) {
+        for make in recent {
+            if make.waits > 0 && make.ended != 0 {
+                self.makes.insert((self.device, make.number), make);
             }
         }
     }
 
-    fn summary(&self, mut recent: Vec<rt::VariantMake>) -> Vec<rt::VariantMake> {
-        recent.retain(|m| m.waits > 0 && m.ended != 0);
-        if let Some(slowest) = self.slowest
-            && !recent.iter().any(|m| m.number == slowest.number)
-        {
-            recent.insert(0, slowest);
+    fn follow(&mut self, previous: Option<Vec<rt::VariantMake>>) -> usize {
+        if let Some(recent) = previous {
+            self.collect(recent);
+            self.device += 1;
         }
-        recent
+        self.device
     }
 }
 
-#[derive(Clone)]
-pub(super) struct VariantObserver {
-    counters: rt::Counters,
-    history: Arc<crate::core::sync::Mutex<VariantHistory>>,
-}
-
-impl VariantObserver {
-    pub(super) fn poll(&self) {
-        let mut history = self.history.lock();
-        let makes = self.counters.variant_makes(history.next);
-        history.observe(&makes);
-    }
-}
-
-// Creation order supplies a session-local device number even if Vulkan reuses a handle.
-static PREVIOUS_VARIANTS: crate::core::sync::Mutex<
-    Vec<Arc<crate::core::sync::Mutex<VariantHistory>>>,
-> = crate::core::sync::Mutex::new(Vec::new());
+static VARIANT_SAMPLES: crate::core::sync::Mutex<VariantSamples> =
+    crate::core::sync::Mutex::new(VariantSamples {
+        device: 0,
+        makes: std::collections::BTreeMap::new(),
+    });
 
 /// The process's [`Folding`], once a device is made.
 static COUNTERS: crate::core::sync::Mutex<Folding> = crate::core::sync::Mutex::new(None);
@@ -977,7 +960,7 @@ pub fn fold_metrics() {
     super::compute::fold_dispatches();
     let (metrics, gauges, kinds) = {
         let mut latest = COUNTERS.lock();
-        let Some((counters, folded, read, _)) = latest.as_mut() else {
+        let Some((counters, folded, read)) = latest.as_mut() else {
             return;
         };
         let metrics = counters.metrics();
@@ -1072,26 +1055,23 @@ fn raise_to<const N: usize>(highest: &mut [u64; N], now: [(&'static str, u64); N
 /// ([`note_highest_metrics`], [`note_gauges`]) and its over-copies' kinds read
 /// ([`note_over_copy_kinds`]), so that the counts line keeps its totals after a let-go
 /// (`RtPlatform::let_go_of_device`) and adds the new device's.
-fn follow(counters: rt::Counters) -> VariantObserver {
+fn follow(counters: rt::Counters) -> usize {
     let mut latest = COUNTERS.lock();
     let mut kinds = Vec::new();
-    if let Some((before, folded, read, observer)) = latest.as_mut() {
-        observer.poll();
-        PREVIOUS_VARIANTS.lock().push(observer.history.clone());
+    let device = VARIANT_SAMPLES
+        .lock()
+        .follow(latest.as_ref().map(|(c, ..)| c.variant_makes(0)));
+    if let Some((before, folded, read)) = latest.as_mut() {
         let metrics = before.metrics();
         fold(folded, folded_counts(&metrics));
         note_highest_metrics(&metrics);
         note_gauges(&before.gauges());
         kinds = unread_kinds(before, read);
     }
-    let observer = VariantObserver {
-        counters: counters.clone(),
-        history: Arc::default(),
-    };
-    *latest = Some((counters, [0; FOLDED_METRICS], 0, observer.clone()));
+    *latest = Some((counters, [0; FOLDED_METRICS], 0));
     drop(latest);
     note_over_copy_kinds(kinds);
-    observer
+    device
 }
 
 /// The over-copies' kinds `counters` names past the first `read` (`rt::Counters::over_copy_kinds`),
@@ -1364,29 +1344,13 @@ pub(super) fn gauges() -> Option<rt::Gauges> {
     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
 }
 
-fn device_waits(
-    previous: &[Arc<crate::core::sync::Mutex<VariantHistory>>],
-    current: Vec<rt::VariantMake>,
-) -> Vec<(usize, rt::VariantMake)> {
-    previous
-        .iter()
-        .enumerate()
-        .filter_map(|(device, h)| Some((device, h.lock().slowest?)))
-        .chain(current.into_iter().map(|m| (previous.len(), m)))
-        .collect()
-}
-
 pub(super) fn slow_variant_makes() -> Vec<(usize, rt::VariantMake)> {
     let latest = COUNTERS.lock();
-    let Some((_, _, _, observer)) = latest.as_ref() else {
-        return Vec::new();
-    };
-    let previous = PREVIOUS_VARIANTS.lock();
-    let mut history = observer.history.lock();
-    let recent = observer.counters.variant_makes(0);
-    let unread = recent.partition_point(|m| m.number < history.next);
-    history.observe(&recent[unread..]);
-    device_waits(&previous, history.summary(recent))
+    let mut samples = VARIANT_SAMPLES.lock();
+    if let Some((counters, ..)) = latest.as_ref() {
+        samples.collect(counters.variant_makes(0));
+    }
+    samples.makes.iter().map(|(&(id, _), &m)| (id, m)).collect()
 }
 
 /// rt's last ended makes of compute kernels' pipelines for a dispatch's variant, of the process's
@@ -1430,26 +1394,11 @@ pub(crate) const SHADER_CACHE_CAPACITY: u64 = 25 << 30;
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) const SHADER_CACHE_CAPACITY: u64 = 1 << 30;
 
-// Imports receive rt's device. Resolve the platform's worker once, at import time.
-#[cfg(windows)]
-static COPY_WORKERS: crate::core::sync::Mutex<
-    std::collections::BTreeMap<vk::Device, std::sync::Weak<super::copied::CopyWorker>>,
-> = crate::core::sync::Mutex::new(std::collections::BTreeMap::new());
-
-#[cfg(windows)]
-pub(super) fn copy_worker(device: &rt::Device) -> std::sync::Weak<super::copied::CopyWorker> {
-    COPY_WORKERS
-        .lock()
-        .get(&device.raw().device.handle())
-        .cloned()
-        .unwrap_or_default()
-}
-
 /// `id<MTLDevice>` on metal2vulkan-runtime: rt's device and what the platform read of it.
 pub struct RtDevice {
-    pub(super) variants: VariantObserver,
+    pub(super) device_id: usize,
     #[cfg(windows)]
-    copy_worker: Arc<super::copied::CopyWorker>,
+    pub(super) copy_worker: Arc<super::copied::CopyWorker>,
     /// rt's device.
     rt: rt::Device,
     /// What its answers depend on.
@@ -1502,7 +1451,6 @@ pub struct HostGpu {
 #[cfg(windows)]
 impl Drop for RtDevice {
     fn drop(&mut self) {
-        COPY_WORKERS.lock().remove(&self.rt.raw().device.handle());
         self.copy_worker.close();
     }
 }
@@ -1708,7 +1656,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     let present_fences =
         fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
     // The process's latest device (the module's docs), the one before it folded first.
-    let variants = follow(device.counters());
+    let device_id = follow(device.counters());
     // Its gauges in the log, where the log asks for them (`super::gauge_log`).
     super::gauge_log::start();
     let facts = facts(&device, floor, &uuid, page_size);
@@ -1772,7 +1720,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
         "{} ({:04x}:{:04x})",
         facts.name, facts.vendor_id, facts.device_id
     );
-    let known = KnownBlocks::default();
+    let known = KnownBlocks::new(device_id);
     // rt's record of the last command buffers, which a loss's lines read from the device where
     // rt read no report of the fault (`super::fault`).
     let recorded = device.clone();
@@ -1786,15 +1734,9 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     let order = || Arc::clone(loss.flights());
     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
     Ok(RtObj::new(RtDevice {
-        variants,
+        device_id,
         #[cfg(windows)]
-        copy_worker: {
-            let worker = Arc::new(super::copied::CopyWorker::new());
-            COPY_WORKERS
-                .lock()
-                .insert(device.raw().device.handle(), Arc::downgrade(&worker));
-            worker
-        },
+        copy_worker: Arc::new(super::copied::CopyWorker::new()),
         rt: device,
         facts,
         caps,
@@ -2554,9 +2496,9 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     /// completion comes after it merges nothing of the GPU's back into the guest's pages it
     /// copied (`super::copied`'s docs, "Not after a reset").
     fn reset_begins(&self) {
+        self.loss.flights().reset_moves();
         #[cfg(windows)]
         self.copy_worker.close();
-        self.loss.flights().reset_moves();
         self.stage_fills.suspend();
     }
 
@@ -3445,7 +3387,7 @@ mod tests {
     use crate::core::platform::values::{OptionSet, TextureDesc};
 
     #[test]
-    fn diag_variant_number_zero_survives_eviction_and_device_switch() {
+    fn diag_follow_collects_resident_waits_and_separates_device_numbers() {
         use crate::core::platform::resource::{ComputePipeline as _, Library as _};
         let device = RtPlatform::new().system_default_device().unwrap();
         let lib = device
@@ -3471,39 +3413,33 @@ mod tests {
         slow.first_wait = 120;
         slow.ended = 200;
         slow.waits = 1;
-        let mut previous = VariantHistory::default();
-        previous.observe(&[slow]);
-        assert_eq!(previous.summary(vec![slow]).len(), 1);
-        let mut ring = std::collections::VecDeque::new();
-        ring.push_back(slow);
-        for number in 1..=300 {
-            let mut make = slow;
-            make.number = number;
-            make.waits = 0;
-            make.first_wait = 0;
-            if ring.len() == 256 {
-                ring.pop_front();
-            }
-            ring.push_back(make);
-            previous.observe(&[make]);
-        }
-        assert_eq!(previous.next, 301);
-        let kept = previous.summary(ring.into());
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].number, 0);
-        let mut new_slow = slow;
-        new_slow.ended = 250;
-        let mut current = VariantHistory::default();
-        current.observe(&[new_slow]);
-        let kept = device_waits(
-            &[Arc::new(crate::core::sync::Mutex::new(previous))],
-            current.summary(vec![new_slow]),
-        );
+        let mut samples = VariantSamples::default();
+        assert_eq!(samples.follow(None), 0);
+        samples.collect(vec![slow]);
+        let mut second = slow;
+        second.number = 1;
+        let mut unfinished = slow;
+        unfinished.number = 2;
+        unfinished.ended = 0;
+        let mut unwaited = slow;
+        unwaited.number = 3;
+        unwaited.waits = 0;
+        // Only these ring residents are visible at the switch. A previously evicted,
+        // unsampled make cannot be recovered here.
         assert_eq!(
-            kept.iter()
-                .map(|(d, m)| (*d, m.number, m.ended))
+            samples.follow(Some(vec![slow, second, unfinished, unwaited])),
+            1
+        );
+        slow.ended = 250;
+        samples.collect(vec![slow]);
+        samples.collect(vec![slow]);
+        assert_eq!(
+            samples
+                .makes
+                .iter()
+                .map(|(&key, m)| (key, m.ended))
                 .collect::<Vec<_>>(),
-            [(0, 0, 200), (1, 0, 250)]
+            [((0, 0), 200), ((0, 1), 200), ((1, 0), 250)]
         );
     }
 

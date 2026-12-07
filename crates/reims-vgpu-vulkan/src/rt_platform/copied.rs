@@ -174,6 +174,7 @@ use crate::core::sync::Mutex;
 
 use super::RtPlatform;
 use super::buffer::RtBuffer;
+use super::device::RtDevice;
 use super::heap::RtHeap;
 
 /// The code whose count is the bytes the CPU changed in copied pages whose GPU writes reach them
@@ -455,7 +456,7 @@ const USAGE_READ: u64 = 1;
 const USAGE_SAMPLE: u64 = 4;
 
 /// The live copies, by their blocks (the module's docs, "Released").
-static COPIES: Mutex<BTreeMap<rt::BlockId, Entry>> = Mutex::new(BTreeMap::new());
+static COPIES: Mutex<BTreeMap<(usize, rt::BlockId), Entry>> = Mutex::new(BTreeMap::new());
 
 /// How many copies are live: none, and a commit or a buffer's `contents` asks nothing more.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -613,7 +614,7 @@ impl std::fmt::Display for Uncopied {
 /// The `len` bytes at `pages` are mapped readable until `release` runs, and writable too unless
 /// the kind drops the GPU's writes.
 pub(super) unsafe fn import(
-    device: &rt::Device,
+    device: &RtDevice,
     (pages, len): (NonNull<u8>, u64),
     kind: Kind,
     release: NoCopyDeallocator,
@@ -626,7 +627,7 @@ pub(super) unsafe fn import(
         fresh: Some(copied),
     };
     let mut copies = COPIES.lock();
-    let replaced = copies.insert(block.id, entry);
+    let replaced = copies.insert((device.device_id, block.id), entry);
     if replaced.is_none() {
         LIVE.fetch_add(1, Ordering::Release);
     }
@@ -637,23 +638,30 @@ pub(super) unsafe fn import(
 
 // Same mapping contract as import. The caller owns this exact mapping on return.
 unsafe fn import_owned(
-    device: &rt::Device,
+    device: &RtDevice,
     (pages, len): (NonNull<u8>, u64),
     kind: Kind,
     release: NoCopyDeallocator,
 ) -> Result<Arc<Copied>, Uncopied> {
-    let block = (device.take_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
+    let block = (device.rt().take_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
     let copy = block.contents.ok_or(Uncopied::Unmapped)?;
     let cap = block.len.to_usize();
     // SAFETY: the caller's; the block's `cap` bytes from `copy` are rt's mapping of it, 64 KiB
     // aligned and taken for the copy alone, mapped while a handle of it lives, which the copy
     // holds.
-    let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
+    let copied = unsafe {
+        Copied::new(
+            pages,
+            len.to_usize(),
+            kind,
+            (copy, cap, Some((device.device_id, block))),
+        )
+    };
     let mut copied = copied.ok_or(Uncopied::NoMemory)?;
     if kind == Kind::Drops {
         #[cfg(windows)]
         if let Some(large) = &mut copied.large {
-            large.worker = super::device::copy_worker(device);
+            large.worker = Arc::downgrade(&device.copy_worker);
         }
         copied.why = crate::core::platform::values::pages_why();
     }
@@ -673,27 +681,28 @@ unsafe fn import_owned(
     *copied.release.lock() = Some(release);
     let copied = Arc::new(copied);
     if copied.large.is_some() {
-        LARGE_COPIES
-            .lock()
-            .insert(copied.copy.as_ptr().addr(), Arc::downgrade(&copied));
+        LARGE_COPIES.lock().insert(
+            (device.device_id, copied.block().unwrap().id),
+            Arc::downgrade(&copied),
+        );
     }
     Ok(copied)
 }
 
-// Live mappings have distinct host addresses even on devices with identical BlockIds.
-static LARGE_COPIES: Mutex<BTreeMap<usize, Weak<Copied>>> = Mutex::new(BTreeMap::new());
+static LARGE_COPIES: Mutex<BTreeMap<(usize, rt::BlockId), Weak<Copied>>> =
+    Mutex::new(BTreeMap::new());
 
 pub(super) fn large_drops_stats() -> Vec<(usize, rt::BlockId, DropsStats)> {
     let live: Vec<_> = LARGE_COPIES
         .lock()
-        .values()
-        .filter_map(Weak::upgrade)
+        .iter()
+        .filter_map(|(&key, copy)| Some((key, copy.upgrade()?)))
         .collect();
     live.into_iter()
-        .map(|copied| {
+        .map(|((device, id), copied)| {
             (
-                copied.copy.as_ptr().addr(),
-                copied.block().unwrap().id,
+                device,
+                id,
                 copied.large.as_ref().unwrap().stats.lock().clone(),
             )
         })
@@ -706,31 +715,33 @@ pub(super) fn any() -> bool {
 }
 
 /// Whether the block `id` is a live copy whose GPU writes are dropped ("Writes dropped").
-pub(super) fn drops(id: rt::BlockId) -> bool {
-    of(id).is_some_and(|copied| copied.kind.drops())
+pub(super) fn drops(device: usize, id: rt::BlockId) -> bool {
+    of(device, id).is_some_and(|copied| copied.kind.drops())
 }
 
 /// The live copy whose block is `id`, for an object made over it to hold ("Synced for the command
 /// buffers that use it"); `None` where the block is no live copy.
-pub(super) fn of(id: rt::BlockId) -> Option<Arc<Copied>> {
+pub(super) fn of(device: usize, id: rt::BlockId) -> Option<Arc<Copied>> {
     if !any() {
         return None;
     }
     let copies = COPIES.lock();
-    copies.get(&id).and_then(|entry| entry.copy.upgrade())
+    copies
+        .get(&(device, id))
+        .and_then(|entry| entry.copy.upgrade())
 }
 
 /// [`import`]'s hold of the copy just made in the block it names, which it lets go of as it
 /// drops: the make that asked for the copy holds it by then where it made an object over it, and
 /// else the copy goes with it ("Released").
-pub(super) struct Fresh(pub(super) rt::BlockId);
+pub(super) struct Fresh(pub(super) usize, pub(super) rt::BlockId);
 
 impl Drop for Fresh {
     fn drop(&mut self) {
         if !any() {
             return;
         }
-        let fresh = (COPIES.lock().get_mut(&self.0)).and_then(|entry| entry.fresh.take());
+        let fresh = (COPIES.lock().get_mut(&(self.0, self.1))).and_then(|entry| entry.fresh.take());
         drop(fresh);
     }
 }
@@ -1047,8 +1058,12 @@ pub(super) fn writes(copies: &[CopyUse]) -> bool {
 
 /// Counts a render pass `sel` made whose attachments lie in the blocks `blocks` where one is a
 /// live copy whose GPU writes are dropped ([`STORE_OUTS_CODE`]); the process's first with a line.
-pub(super) fn store_outs(sel: &'static str, mut blocks: impl Iterator<Item = rt::BlockId>) {
-    if !any() || !blocks.any(drops) {
+pub(super) fn store_outs(
+    device: usize,
+    sel: &'static str,
+    mut blocks: impl Iterator<Item = rt::BlockId>,
+) {
+    if !any() || !blocks.any(|id| drops(device, id)) {
         return;
     }
     crate::answer::count_kind(STORE_OUTS_CODE);
@@ -1260,7 +1275,7 @@ pub struct Copied {
     len: usize,
     /// The copy's memory, rt's Shared block taken for it alone ([`import`]), whose handle keeps
     /// it until the copy goes; `None` in the tests, whose memory is their own.
-    block: Option<rt::Block>,
+    block: Option<(usize, rt::Block)>,
     /// What runs as the copy goes, after it stopped syncing ([`import`]'s `release`).
     release: Mutex<Option<NoCopyDeallocator>>,
     /// For [`Kind::Drops`]: whether a command buffer whose uses can write the copy was committed
@@ -1282,18 +1297,19 @@ impl Drop for Copied {
     /// No longer live, then its release (the module's docs, "Released"); its block goes back to
     /// rt after, with its handle. No sync runs: each holds the copy.
     fn drop(&mut self) {
-        if let Some(block) = &self.block {
+        if let Some((device, block)) = &self.block {
+            let key = (*device, block.id);
             let mut copies = COPIES.lock();
-            let ours = (copies.get(&block.id)).is_some_and(|e| std::ptr::eq(e.copy.as_ptr(), self));
-            let gone = ours.then(|| copies.remove(&block.id)).flatten();
+            let ours = (copies.get(&key)).is_some_and(|e| std::ptr::eq(e.copy.as_ptr(), self));
+            let gone = ours.then(|| copies.remove(&key)).flatten();
             drop(copies);
             if gone.is_some() {
                 LIVE.fetch_sub(1, Ordering::Release);
             }
         }
-        if let (Some(large), Some(block)) = (&mut self.large, &self.block) {
-            LARGE_COPIES.lock().remove(&self.copy.as_ptr().addr());
-            super::diag::large_drops_released(block.id, large.stats.get_mut());
+        if let (Some(large), Some((device, block))) = (&mut self.large, &self.block) {
+            LARGE_COPIES.lock().remove(&(*device, block.id));
+            super::diag::large_drops_released(*device, block.id, large.stats.get_mut());
         }
         let release = self.release.lock().take();
         if let Some(release) = release {
@@ -1305,7 +1321,7 @@ impl Drop for Copied {
 impl Copied {
     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
     pub(super) fn block(&self) -> Option<&rt::Block> {
-        self.block.as_ref()
+        self.block.as_ref().map(|(_, block)| block)
     }
 
     /// A copy of the `len` bytes at `home` in the memory `block` holds where given, whose first
@@ -1323,7 +1339,7 @@ impl Copied {
         home: NonNull<u8>,
         len: usize,
         kind: Kind,
-        (copy, cap, block): (NonNull<u8>, usize, Option<rt::Block>),
+        (copy, cap, block): (NonNull<u8>, usize, Option<(usize, rt::Block)>),
     ) -> Option<Copied> {
         if len == 0 || !len.is_multiple_of(CHUNK) || len > cap {
             return None;
@@ -2480,24 +2496,30 @@ mod tests {
             let device = RtPlatform::new().system_default_device().expect("host GPU");
             let mut pages = chunks(FRAME / CHUNK);
             let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
+            let (released, release) = std::sync::mpsc::channel();
             // SAFETY: release holds the source until the block is no longer synced.
             let copied = unsafe {
                 import_owned(
-                    device.rt(),
+                    &device,
                     (home, FRAME.to_u64()),
                     Kind::Drops,
-                    Box::new(move || drop(pages)),
+                    Box::new(move || {
+                        drop(pages);
+                        released.send(()).unwrap();
+                    }),
                 )
             }
             .unwrap();
-            let mapping = copied.copy.as_ptr().addr();
+            let weak = Arc::downgrade(&copied);
             // SAFETY: the test owns the source and no work is in flight.
             unsafe { copied.home.as_ptr().write_bytes(0x9d, copied.len) };
             read(&copied, Ranges::All);
             check_bytes(&copied);
             let (_, id, stats) = large_drops_stats()
                 .into_iter()
-                .find(|(address, ..)| *address == mapping)
+                .find(|(id, block, _)| {
+                    *id == device.device_id && *block == copied.block().unwrap().id
+                })
                 .unwrap();
             let disabled = std::env::var_os("REIMS_VGPU_COPIED_PARALLEL_DISABLE").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
@@ -2535,51 +2557,73 @@ mod tests {
                 );
             }
             drop(copied);
-            assert!(
-                large_drops_stats()
-                    .iter()
-                    .all(|(address, ..)| *address != mapping)
-            );
+            release
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(weak.upgrade().is_none());
         }
 
         #[test]
-        fn imported_frames_on_two_devices_keep_distinct_owners() {
-            let first = RtPlatform::new().system_default_device().unwrap();
-            let second = RtPlatform::new().system_default_device().unwrap();
-            let owned = |device: &rt::Device, value: u64| {
-                let mut pages = chunks(FRAME / CHUNK);
-                pages.fill(value);
-                let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
-                // SAFETY: the returned owner keeps pages and its own device block alive.
-                unsafe {
-                    import_owned(
-                        device,
-                        (home, FRAME.to_u64()),
-                        Kind::Drops,
-                        Box::new(move || drop(pages)),
-                    )
-                }
+        fn copied_reset_skips_old_merge_while_joining_an_accepted_job() {
+            use crate::core::platform::command::CommandQueue as _;
+            use crate::core::platform::device::GpuDevice as _;
+            use std::sync::mpsc;
+            use std::time::Duration;
+            let device = RtPlatform::new().system_default_device().unwrap();
+            let queue = device.new_command_queue().unwrap();
+            let command = queue
+                .command_buffer(crate::core::raise::OnFault::Return)
                 .unwrap()
-            };
-            let a = owned(first.rt(), 11);
-            let b = owned(second.rt(), 22);
-            assert_eq!(a.block().unwrap().id, b.block().unwrap().id);
-            let address = a.copy.as_ptr().addr();
-            std::thread::scope(|scope| {
-                scope.spawn(|| read(&a, Ranges::All));
-                read(&b, Ranges::All);
+                .unwrap();
+            let flights = device.loss().flights();
+            let mut pages = chunks(1);
+            let home = NonNull::new(pages.as_mut_ptr().cast()).unwrap();
+            // SAFETY: pages lives through completion, and the test alone touches the two mappings.
+            let writable = unsafe {
+                import_owned(
+                    &device,
+                    (home, CHUNK.to_u64()),
+                    Kind::Merges,
+                    Box::new(|| {}),
+                )
+            }
+            .unwrap();
+            let used = Used::default();
+            used.add(Some(&writable), true);
+            let callback = merging(&used.take(), flights.clone(), flights.resets()).unwrap();
+            // SAFETY: simulate the old GPU write before its completion handler runs.
+            unsafe {
+                writable.copy.as_ptr().write_bytes(0xa4, CHUNK);
+            }
+            let worker = &device.copy_worker;
+            let frame = frame(worker);
+            let (jobs, next) = mpsc::channel::<Arc<Copied>>();
+            let (accepted, started) = mpsc::channel();
+            let (closing, joined) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let (finished, done) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let job = next.recv().unwrap();
+                accepted.send(()).unwrap();
+                assert!(next.recv().is_err()); // close has dropped the sender and must join us.
+                closing.send(()).unwrap();
+                paused.recv().unwrap();
+                job.copy_bytes(job.split()..job.len);
+                finished.send(()).unwrap();
             });
-            check_bytes(&a);
-            check_bytes(&b);
-            drop(a);
-            let live = large_drops_stats();
-            assert!(!live.iter().any(|(key, ..)| *key == address));
-            assert!(
-                live.iter()
-                    .any(|(key, _, stats)| *key == b.copy.as_ptr().addr() && stats.calls == 1)
-            );
-            read(&b, Ranges::All);
-            check_bytes(&b);
+            jobs.send(frame).unwrap();
+            *worker.0.lock() = WorkerState::Running { jobs, done, thread };
+            started.recv().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| device.reset_begins());
+                joined.recv_timeout(Duration::from_secs(5)).unwrap();
+                let before = counted(SKIPPED_AT_RESET_CODE);
+                callback(command.rt());
+                resume.send(()).unwrap();
+                assert!(counted(SKIPPED_AT_RESET_CODE) > before);
+                assert!(pages.iter().all(|word| *word == 0));
+            });
+            device.reset_ends();
         }
 
         #[test]

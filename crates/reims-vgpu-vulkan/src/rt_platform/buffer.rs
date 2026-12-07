@@ -797,6 +797,7 @@ impl Drop for RtBuffer {
 /// dma-buf imports and the pages of its copies ([`HostMappings`]), known or not.
 #[derive(Default, Clone)]
 pub struct KnownBlocks {
+    device_id: usize,
     /// The blocks known, by their GPU address.
     known: Arc<Mutex<BTreeMap<u64, rt::Block>>>,
     /// The copy each known block that is one holds, by its block.
@@ -825,13 +826,20 @@ impl HostMappings {
 }
 
 impl KnownBlocks {
+    pub(super) fn new(device_id: usize) -> Self {
+        Self {
+            device_id,
+            ..Self::default()
+        }
+    }
+
     /// Knows `block` by its GPU address, in place of a block known there before, holding the
     /// copy it is, where it is one: the address, which rt states for every block it takes or
     /// imports (`BlockInfo::gpu_address`). A block that states none, an exported one alone, which
     /// no caller hands it, is not known (no pin can lie in it): `None`.
     pub fn know(&self, block: rt::Block) -> Option<u64> {
         let at = block.gpu_address?;
-        let copy = super::copied::of(block.id);
+        let copy = super::copied::of(self.device_id, block.id);
         let id = block.id;
         let replaced = self.known.lock().insert(at, block);
         let mut copies = self.copies.lock();
@@ -1423,7 +1431,7 @@ fn in_known(
         // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
         // does (the module's docs, "A copy at the refusal point").
         Ok(made) => {
-            let placed = (false, super::copied::of(block.id));
+            let placed = (false, super::copied::of(device.device_id, block.id));
             Some(Some(buffer_of(device, made, o.answered, placed, None)))
         }
         Err(error) => {
@@ -1623,10 +1631,10 @@ fn no_copy(
         }
     };
     // A copy just made is the buffer's to hold from here (`super::copied::Fresh`).
-    let _fresh = super::copied::Fresh(block.id);
+    let _fresh = super::copied::Fresh(device.device_id, block.id);
     let copy = copy.map(|(block, offset)| (block.id, offset));
     // In place in a known block whose writes are not dropped.
-    let in_place = o.read_only && !super::copied::drops(block.id);
+    let in_place = o.read_only && !super::copied::drops(device.device_id, block.id);
     let (bytes, storage) = ((&block, offset), o.storage);
     // The deallocator is let go of unrun before the import goes, whose release would run it.
     let Some(made) = range_of(device, sel, bytes, length, storage, zero_from, copy) else {
@@ -1636,7 +1644,7 @@ fn no_copy(
     if in_place {
         read_only(sel);
     }
-    let placed = (false, super::copied::of(block.id));
+    let placed = (false, super::copied::of(device.device_id, block.id));
     Some(buffer_of(device, made, o.answered, placed, deallocator))
 }
 
@@ -2434,7 +2442,7 @@ fn copied(
     // runs, which runs only from `then`, from the copy's release, as the copy goes, once nothing
     // syncs it; the pages they lie in are mapped readable, as `by_pointer`'s are, and writable
     // unless `kind` drops the GPU's writes, where nothing writes them.
-    match unsafe { super::copied::import(device.rt(), (at, len), kind, release) } {
+    match unsafe { super::copied::import(device, (at, len), kind, release) } {
         Ok(block) => {
             let _ = id.set(block.id);
             (homes.0.lock()).insert(block.id, at.as_ptr().addr().to_u64());
@@ -2558,7 +2566,7 @@ pub fn import_known(
     then: impl FnOnce() + Send + 'static,
 ) -> Option<(rt::Block, u64, u64)> {
     let (block, offset) = import_pages(device, sel, first, length, access, then)?;
-    let _fresh = super::copied::Fresh(block.id);
+    let _fresh = super::copied::Fresh(device.device_id, block.id);
     let Some(at) = device.known_blocks().know(block.clone()) else {
         unaddressed(sel, block.id);
         return None;
@@ -2770,10 +2778,12 @@ impl RtObj<RtBuffer> {
         }
         let pointer = pages_memory_kind()?;
         let made = self.rt.get()?;
-        Some(match super::copied::of(made.block()) {
-            Some(_) => "own",
-            None => pointer,
-        })
+        Some(
+            match super::copied::of(self.device.device_id, made.block()) {
+                Some(_) => "own",
+                None => pointer,
+            },
+        )
     }
 
     /// The texture `sel` makes of `descriptor` over the buffer's bytes from `offset`, rows
@@ -6364,7 +6374,7 @@ mod tests {
             POINTER_REFUSED.set(false);
             let (block, offset, at) = known.expect("an import known to the device");
             assert!(
-                super::super::copied::of(block.id).is_some(),
+                super::super::copied::of(device.device_id, block.id).is_some(),
                 "drops: {drops}: a copy"
             );
             let pin = at + page + 64;
@@ -6406,6 +6416,111 @@ mod tests {
             drop(pinned);
             drop(device.known_blocks().forget(block.id));
         }
+    }
+
+    #[test]
+    fn copied_import_handoff_keeps_same_block_on_two_devices_independent() {
+        let first = RtPlatform::new().system_default_device().unwrap();
+        let second = RtPlatform::new().system_default_device().unwrap();
+        let import = |device: &RtObj<RtDevice>| {
+            let page = device.facts().page_size.to_usize();
+            let mut storage = vec![0u8; 2 * page];
+            let offset = storage.as_ptr().align_offset(page);
+            let pages = HostPtr::from_ptr(storage[offset..].as_mut_ptr());
+            let (release, released) = std::sync::mpsc::channel();
+            POINTER_REFUSED.set(true);
+            let made = import_pages(
+                device,
+                "two devices",
+                pages,
+                page.to_u64(),
+                PagesAccess::Writable,
+                move || {
+                    drop(storage);
+                    release.send(()).unwrap();
+                },
+            );
+            POINTER_REFUSED.set(false);
+            let (block, offset) = made.unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(block.id.get(), 1);
+            (block, pages, released)
+        };
+        // Both formal imports are still held by Fresh when their device-local IDs collide.
+        let (a, a_pages, a_released) = import(&first);
+        let (b, b_pages, b_released) = import(&second);
+        assert_eq!(a.id, b.id);
+        let hold = |device: &RtObj<RtDevice>, block: &rt::Block| {
+            let _fresh = super::super::copied::Fresh(device.device_id, block.id);
+            let pin = device.known_blocks().know(block.clone()).unwrap();
+            device
+                .new_buffer(BufferDesc {
+                    length: 256,
+                    ..pinned(pin, 0, None)
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let left = hold(&first, &a);
+        let right = hold(&second, &b);
+        assert_eq!(left.host_contents(), a_pages);
+        assert_eq!(right.host_contents(), b_pages);
+        let submit =
+            |device: &RtObj<RtDevice>, buffer: &RtObj<RtBuffer>, pages: HostPtr, value: u8| {
+                let scratch = device
+                    .new_buffer_of_length(OnFault::Return, 128, 0)
+                    .unwrap()
+                    .unwrap();
+                let queue = device.new_command_queue().unwrap();
+                // SAFETY: the pinned buffer holds the import and no submission uses these bytes yet.
+                unsafe {
+                    pages.as_ptr::<u8>().write_bytes(value, 64);
+                    scratch
+                        .contents()
+                        .as_ptr::<u8>()
+                        .add(64)
+                        .write_bytes(value + 1, 64);
+                }
+                blit_and_wait(
+                    &queue,
+                    vec![
+                        BlitCmd::CopyBufferToBuffer {
+                            source_buffer: Some(buffer),
+                            source_offset: 0,
+                            destination_buffer: Some(&scratch),
+                            destination_offset: 0,
+                            size: 64,
+                        },
+                        BlitCmd::CopyBufferToBuffer {
+                            source_buffer: Some(&scratch),
+                            source_offset: 64,
+                            destination_buffer: Some(buffer),
+                            destination_offset: 128,
+                            size: 64,
+                        },
+                    ],
+                );
+                assert_eq!(read(scratch.contents(), 64), [value; 64]);
+                assert_eq!(read(pages.wrapping_add(128), 64), [value + 1; 64]);
+            };
+        use std::sync::mpsc::TryRecvError::Empty;
+        assert_eq!(a_released.try_recv(), Err(Empty));
+        assert_eq!(b_released.try_recv(), Err(Empty));
+        std::thread::scope(|scope| {
+            scope.spawn(|| submit(&first, &left, a_pages, 0x11));
+            submit(&second, &right, b_pages, 0x33);
+        });
+        assert_eq!(read(a_pages.wrapping_add(128), 64), [0x12; 64]);
+        assert_eq!(read(b_pages.wrapping_add(128), 64), [0x34; 64]);
+        drop(left);
+        drop(first.known_blocks().forget(a.id));
+        a_released.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first.known_blocks().home_of(a.id), None);
+        assert_eq!(b_released.try_recv(), Err(Empty));
+        submit(&second, &right, b_pages, 0x55);
+        drop(right);
+        drop(second.known_blocks().forget(b.id));
+        b_released.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     /// On the GPU the test holds: a Managed buffer over a copy of host pages, its pointer refused,

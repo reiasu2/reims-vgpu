@@ -1755,6 +1755,7 @@ fn allocations_line(m: &rt::Metrics) -> String {
 }
 
 fn large_drops_line(
+    device: usize,
     id: impl std::fmt::Debug,
     stats: &super::copied::DropsStats,
     state: &str,
@@ -1769,7 +1770,7 @@ fn large_drops_line(
         )
     };
     format!(
-        "reims-vgpu: rt-diag large Drops: block={id:?} {state} calls={} ranges={} fallback_calls={} read_bytes={} written_bytes={} parallel={} lock({}) copy({})\n",
+        "reims-vgpu: rt-diag large Drops: device={device} block={id:?} {state} calls={} ranges={} fallback_calls={} read_bytes={} written_bytes={} parallel={} lock({}) copy({})\n",
         stats.calls,
         stats.ranges,
         stats.fallback_calls,
@@ -1781,9 +1782,13 @@ fn large_drops_line(
     )
 }
 
-pub(super) fn large_drops_released(id: rt::BlockId, stats: &super::copied::DropsStats) {
+pub(super) fn large_drops_released(
+    device: usize,
+    id: rt::BlockId,
+    stats: &super::copied::DropsStats,
+) {
     if stats.calls > 0 {
-        say(&large_drops_line(id, stats, "released"));
+        say(&large_drops_line(device, id, stats, "released"));
     }
 }
 
@@ -2833,9 +2838,9 @@ pub fn write() {
     }
     #[cfg(windows)]
     super::d3d11_surface::write_import_answers(&mut out);
-    for (_, id, stats) in super::copied::large_drops_stats() {
+    for (device, id, stats) in super::copied::large_drops_stats() {
         if stats.calls > 0 {
-            out.push_str(&large_drops_line(id, &stats, "live"));
+            out.push_str(&large_drops_line(device, id, &stats, "live"));
         }
     }
     if !out.is_empty() {
@@ -3962,10 +3967,14 @@ mod tests {
         for ns in [1010, 5001] {
             stats.copy.note(ns);
         }
-        assert_eq!(
-            large_drops_line(7, &stats, "live"),
-            "reims-vgpu: rt-diag large Drops: block=7 live calls=2 ranges=17 fallback_calls=1 read_bytes=8192 written_bytes=8192 parallel=0 lock(total_ns=2501 max_ns=2001 p50_upper_ns=1000 p95_upper_ns=2001) copy(total_ns=6011 max_ns=5001 p50_upper_ns=2000 p95_upper_ns=5001)\n"
-        );
+        for state in ["live", "released"] {
+            assert_eq!(
+                large_drops_line(3, 7, &stats, state),
+                format!(
+                    "reims-vgpu: rt-diag large Drops: device=3 block=7 {state} calls=2 ranges=17 fallback_calls=1 read_bytes=8192 written_bytes=8192 parallel=0 lock(total_ns=2501 max_ns=2001 p50_upper_ns=1000 p95_upper_ns=2001) copy(total_ns=6011 max_ns=5001 p50_upper_ns=2000 p95_upper_ns=5001)\n"
+                )
+            );
+        }
     }
 
     #[test]
