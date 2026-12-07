@@ -1514,6 +1514,7 @@ fn hashed_name(bytes: &[u8]) -> String {
 /// `runtime` leaves no room even for that, `<hash>.qmp` in `short`, which always fits. A VM's
 /// socket stays where earlier reims-ctl put it wherever that path fits, so a VM it started is
 /// found.
+#[cfg(test)]
 pub fn qmp_socket_in(dir: &Path, name: &str, runtime: &Path, short: &Path) -> PathBuf {
     let own = dir.join(OWN_QMP_SOCKET);
     if own.as_os_str().len() < 100 {

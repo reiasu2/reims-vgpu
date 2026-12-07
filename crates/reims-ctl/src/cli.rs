@@ -1116,7 +1116,10 @@ pub fn main(cli: Cli) -> Result<i32> {
             }
             .save_around(|| {
                 // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
+                // Skipped when building an Intel-only runtime (`REIMS_INSTALL_SKIP_ARM64=1`).
                 if Profile::supported_on(host).contains(&Profile::VmappleArm64)
+                    && std::env::var_os("REIMS_INSTALL_SKIP_ARM64").as_deref()
+                        != Some(std::ffi::OsStr::new("1"))
                     && !crate::ambrosia::is_kept()
                 {
                     println!(
