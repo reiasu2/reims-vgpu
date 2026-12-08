@@ -356,6 +356,11 @@ pub struct PoolSnapshot {
 /// Where the pool's blocks come from (metal2vulkan-runtime's `Device::take_block` and
 /// `release_block`).
 pub trait BlockSource: Send + Sync {
+    /// Holds background allocations across the entire snapshot's address replay.
+    fn hold_block_replay(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// A block of `class` at least `len` long ([`BlockInfo::len`]). Waits only when no block is
     /// ready.
     fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError>;

@@ -1761,17 +1761,28 @@ impl std::fmt::Display for RtForms<'_> {
 /// commit the library is built on ([`metal2vulkan_pin`]).
 const MANIFEST: &str = include_str!("../../../../Cargo.toml");
 
-/// The metal2vulkan commit the library is built on: the `rev` the workspace's `Cargo.toml` names
-/// for `metal2vulkan-runtime`, or `unknown` where it names none.
+/// The metal2vulkan source commit: the dependency's git revision, or the declared source
+/// snapshot for a local path dependency. Distribution provenance records local patches.
 pub(crate) fn metal2vulkan_pin() -> &'static str {
     pin_in(MANIFEST).unwrap_or("unknown")
 }
 
-/// The `rev` of `manifest`'s `metal2vulkan-runtime` dependency line, where it names one.
+/// The git revision, or a local path dependency's explicitly declared source snapshot.
 fn pin_in(manifest: &str) -> Option<&str> {
     let line = (manifest.lines()).find(|l| l.starts_with("metal2vulkan-runtime = "))?;
-    let (_, rev) = line.split_once("rev = \"")?;
-    rev.split_once('"').map(|(rev, _)| rev)
+    if let Some((_, rev)) = line.split_once("rev = \"") {
+        return rev.split_once('"').map(|(rev, _)| rev);
+    }
+    if !line.contains("path = \"") {
+        return None;
+    }
+    let (_, metadata) = manifest.split_once("[workspace.metadata.source-snapshots]")?;
+    metadata
+        .lines()
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .find_map(|line| line.strip_prefix("metal2vulkan = \""))?
+        .split_once('"')
+        .map(|(rev, _)| rev)
 }
 
 /// The line [`open`] logs at warn once its device is made, so that a user's log at the level
@@ -3006,7 +3017,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         let rt = self.rt();
         let alloc_len = (len.max(4096) + 4095) & !4095;
         let stage = rt
-            .take_block(rt::MemoryClass::Shared, alloc_len)
+            .take_local_block(rt::MemoryClass::Shared, alloc_len)
             .map_err(|_| "standalone buffer readback: staging take_block failed")?;
         let res = (|| -> Result<Vec<u8>, &'static str> {
             let dst_buf = rt
@@ -3063,7 +3074,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         }
         let rt = self.rt();
         let alloc_len = (len.max(4096) + 4095) & !4095;
-        let Ok(stage) = rt.take_block(rt::MemoryClass::Shared, alloc_len) else {
+        let Ok(stage) = rt.take_local_block(rt::MemoryClass::Shared, alloc_len) else {
             return false;
         };
         if let Some(ptr) = stage.contents {
@@ -3106,7 +3117,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         let rt = self.rt();
         let alloc_len = (total.max(4096) + 4095) & !4095;
         let stage = rt
-            .take_block(rt::MemoryClass::Shared, alloc_len)
+            .take_local_block(rt::MemoryClass::Shared, alloc_len)
             .map_err(|_| "standalone texture readback: staging take_block failed")?;
         let res = (|| -> Result<Vec<u8>, &'static str> {
             let dst_buf = rt
@@ -3173,7 +3184,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         }
         let rt = self.rt();
         let alloc_len = (total.max(4096) + 4095) & !4095;
-        let Ok(stage) = rt.take_block(rt::MemoryClass::Shared, alloc_len) else {
+        let Ok(stage) = rt.take_local_block(rt::MemoryClass::Shared, alloc_len) else {
             return false;
         };
         if let Some(ptr) = stage.contents {
@@ -3461,9 +3472,13 @@ mod tests {
             pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
             "{pin}"
         );
-        let types = (MANIFEST.lines()).find(|l| l.starts_with("metal2vulkan = "));
+        let types = (MANIFEST.lines()).find(|l| l.starts_with("metal2vulkan = {"));
         assert!(
-            types.is_some_and(|l| l.contains(&format!("rev = \"{pin}\""))),
+            types.is_some_and(|line| {
+                line.contains(&format!("rev = \"{pin}\""))
+                    || (line.contains("path = \"")
+                        && MANIFEST.contains("[workspace.metadata.source-snapshots]"))
+            }),
             "{types:?}"
         );
         assert_eq!(pin_in("[workspace.dependencies]\n"), None);
@@ -3471,6 +3486,21 @@ mod tests {
             pin_in("metal2vulkan-runtime = { path = \"../metal2vulkan\" }"),
             None
         );
+        let revision = "50b6b515df14434eeaa2319cdca88b501dcbcce5";
+        let local = format!(
+            "[workspace.metadata.source-snapshots]\nmetal2vulkan = \"{revision}\"\n\
+             [workspace.dependencies]\nmetal2vulkan-runtime = {{ path = \"../runtime\" }}\n"
+        );
+        assert_eq!(pin_in(&local), Some(revision));
+        let git = format!(
+            "metal2vulkan-runtime = {{ git = \"https://example.test/runtime\", rev = \"{revision}\" }}"
+        );
+        assert_eq!(pin_in(&git), Some(revision));
+        let misplaced = format!(
+            "[workspace.metadata.source-snapshots]\n[other]\nmetal2vulkan = \"{revision}\"\n\
+             metal2vulkan-runtime = {{ path = \"../runtime\" }}\n"
+        );
+        assert_eq!(pin_in(&misplaced), None);
     }
 
     /// Only Vulkan's `INTEGRATED_GPU` is an integrated GPU: a discrete, virtual, CPU or other

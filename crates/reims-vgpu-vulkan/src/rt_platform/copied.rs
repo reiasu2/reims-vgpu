@@ -476,7 +476,7 @@ pub(super) unsafe fn import(
     kind: Kind,
     release: NoCopyDeallocator,
 ) -> Result<rt::Block, Uncopied> {
-    let block = (device.take_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
+    let block = (device.take_local_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
     let copy = block.contents.ok_or(Uncopied::Unmapped)?;
     let (id, taken, cap) = (block.id, block.clone(), block.len.to_usize());
     // SAFETY: the caller's; the block's `cap` bytes from `copy` are rt's mapping of it, 64 KiB
