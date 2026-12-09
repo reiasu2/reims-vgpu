@@ -3187,7 +3187,7 @@ fn vm_menu(row: &VmRow, all: bool, host: Host) -> Vec<(VmCommand, &'static str)>
 fn usb_available(host: Host, vm: &Vm) -> Result<(), String> {
     crate::usb::available(host)?;
     if vm.config.profile == Profile::VmappleArm64 && host.os != Os::Linux {
-        return Err(format!("{}: {}", vm.name(), crate::usb::LINUX_ONLY));
+        return Err(format!("{}: {}", vm.name(), crate::usb::ONLY));
     }
     Ok(())
 }
@@ -3811,10 +3811,10 @@ fn draw_usb(
     );
     lines.push(Line::from(""));
     let first_row = lines.len();
-    if rows.is_empty() {
-        lines.push(Line::from(
-            "No USB devices are plugged into this host, other than hubs.",
-        ));
+    // Why none is listed, where QEMU's libusb, which lists them on Windows, can't be loaded.
+    let unlisted = devices.is_empty().then(usb::unlisted).flatten();
+    if rows.is_empty() || unlisted.is_some() {
+        lines.push(Line::from(usb::none_listed(unlisted)));
     }
     let name_w = rows
         .iter()
@@ -3830,7 +3830,9 @@ fn draw_usb(
             name.push('…');
         }
         let notes = r.notes(devices);
-        closed |= r.device.as_ref().is_some_and(|d| !d.usable());
+        // The hint below is for devices QEMU can't open, not for one holding a disk the host uses,
+        // which the guard refuses whatever its driver.
+        closed |= (r.device.as_ref()).is_some_and(|d| !d.usable() && d.holds().is_none());
         let text = format!(
             "{} [{}] {name:<name_w$}  {}{}",
             if i == choice { "›" } else { " " },
@@ -4915,7 +4917,7 @@ mod tests {
         press(&mut app, [KeyCode::Char('p')]);
         assert!(app.overlay.is_none());
         let said = &app.status.as_ref().unwrap().0;
-        assert_eq!(said, crate::usb::LINUX_ONLY);
+        assert_eq!(said, crate::usb::ONLY);
 
         let mut app = App::with(LINUX);
         app.reload().unwrap();

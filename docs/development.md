@@ -188,11 +188,15 @@ GitHub releases, each day at 08:00 UTC, from master's head:
   them from the same commit, in Arch Linux's container: Reims OS's packages (`os/build-pkgs.sh`),
   whose reims-vgpu is a build of the commit of its own against Arch Linux's libraries (the Linux
   archive links Ubuntu's), and the ISO that carries them (`os/build-iso.sh`), which must stay
-  under 2 GiB, the most a release takes in one file. A check job installs the packages in new
-  containers (`os/check-pkgs.sh` fresh and corrupt). Where either job fails, the release is made
-  with the archives alone, its notes say that Reims OS's jobs failed, and the run ends failed. The
-  run's artifacts keep the ISO's kernel, initramfs and volume label for 7 days, for
-  `os/check-iso.sh` in the lab.
+  under 2 GiB, the most a release takes in one file. The job then boots each of the ISO's UEFI
+  entries and its BIOS entry in a VM with KVM (`os/check-boot.sh`, below), and a failed check
+  fails it; where the runner gives no KVM, the job fails without booting. It also checks what the
+  installer's driver step gives an NVIDIA card (`os/check-chwd.sh`, below), and a failed check
+  fails it too. A check job installs the packages in new containers (`os/check-pkgs.sh` fresh and
+  corrupt). Where either job fails, the release is made with the archives alone, its notes say
+  that Reims OS's jobs failed, and the run ends failed. The run's artifacts keep the ISO's kernel,
+  initramfs and volume label for 7 days, for `os/check-iso.sh` in the lab, and the boot check's
+  serial logs, reads and screendumps.
 - `.github/release.sh` holds the workflow's steps: the version, the packing, the check of an
   archive unpacked with no install and no checkout, the notes, and the choice of the nightlies to
   delete. Run `.github/release.sh` with no arguments for its usage.
@@ -213,6 +217,87 @@ GitHub releases, each day at 08:00 UTC, from master's head:
 The workflow uses the run's own `GITHUB_TOKEN`, with `contents: write` in its publish job alone,
 and no other secret. macOS's binaries are ad-hoc signed and not notarized, which would need
 Apple's credentials.
+
+### Reims OS's boot menus
+
+The ISO boots through UEFI with systemd-boot (`os/profile/efiboot/loader/entries`) and through
+BIOS with syslinux (`os/profile/syslinux/syslinux.cfg`). Its initramfs carries the GPUs' kernel
+modules, nouveau, i915 and xe among them (mkinitcpio's kms hook), which load as the initramfs's
+udev finds their cards.
+
+- UEFI's default entry, "Reims OS installer", boots with `module_blacklist=nouveau`. On an NVIDIA
+  card the live session then draws on the framebuffer the firmware set up (simpledrm), which
+  nouveau would otherwise take over in the initramfs. The installed system is not affected: on an
+  NVIDIA card it boots NVIDIA's own driver, whose package blacklists nouveau.
+- UEFI's second entry, "Reims OS installer (safe graphics)", is the default's with `nomodeset`,
+  for a screen that stops during boot: the GPUs' kernel drivers drive no card, and the live
+  session draws on the firmware's framebuffer whatever the GPU. It is the fallback where another
+  driver than nouveau stops a boot, such as i915 or xe, which load at the same point.
+- BIOS's one entry, "Reims OS installer", boots with `vga=0x318` and `module_blacklist=nouveau`.
+  `vga=0x318` has the kernel's setup code set VESA mode 0x118 (1024x768, true colour) through the
+  card's video BIOS, a framebuffer the kernel gives simpledrm; without it a BIOS boot starts in
+  text mode, which gives simpledrm none. On an NVIDIA card the live session then draws on that
+  framebuffer, as on UEFI. A video BIOS that lacks mode 0x118 has the kernel wait 30 s at its
+  video mode prompt and then start in text mode, with no DRM card (measured under SeaBIOS with a
+  mode its standard VGA lacks): with nouveau kept off, a machine whose only GPU is an NVIDIA card
+  then shows no live session, and its UEFI boot is the way to install.
+
+`os/check-boot.sh` boots each UEFI entry once in a VM, with virtio-vga under OVMF and no network,
+and the BIOS entry once, under SeaBIOS with QEMU's standard VGA, whose DRM driver (bochs) it keeps
+out at syslinux's prompt (`modprobe.blacklist=bochs`) so that only the video BIOS's framebuffer
+can give a DRM card. It reads the guest over its serial console: the default entry's command
+line, nouveau not loaded and refused by the kernel, and the session's sway; the safe graphics
+entry's command line, its DRM card on simpledrm, and the session's sway; the BIOS entry's command
+line, nouveau not loaded and refused, its DRM card on simpledrm, and the session's sway. A UEFI
+boot whose serial console holds nothing past OVMF's line for starting systemd-boot, that line or
+none, and has not grown for 60 s, is booted once more with new UEFI variables: OVMF stalled after
+its screen set-up on a release's runner, and on the same QEMU and OVMF in the lab with a vCPU
+busy and QEMU's main loop idle, until a QMP command released it. The restart is printed on the
+entry's line (`restarts=1`) with the CPU seconds of QEMU's main thread and vCPU threads over the
+quiet seconds, the stalled attempt's serial log and screendump are kept, and a second stall
+fails the entry. The release's job runs these boots on the QEMU of the reims-vgpu package it has
+just built, with that install's own UEFI firmware and SeaBIOS, rather than on Arch Linux's, whose
+qemu-system-x86 11.1.4-1 with edk2-ovmf 202611-1 stalls in OVMF on about one UEFI boot in six
+until a QMP command wakes it. The check reads QEMU's own log of the serial console from the VM's
+start, not the script's socket, which gets only what the VM writes while it is connected;
+`os/check-boot-test.py` tests it. These entries have not been booted on a machine with an NVIDIA
+card: the release job and the lab (`os/check-iso.sh`, `os/check-boot.sh`) boot the ISO in VMs
+alone.
+
+### NVIDIA's drivers on Reims OS
+
+The ISO carries no NVIDIA driver: its live session draws on the firmware's framebuffer
+(simpledrm) on an NVIDIA card, and the installer installs the driver into the installed system.
+Its driver step is CachyOS's chwd (Calamares's chwd job runs `chwd --autoconfigure` in the
+installed system after pacstrap), which installs, for each GPU, the matching profile of highest
+priority in its `graphic_drivers/profiles.toml`, from the repositories, as the rest of the online
+install does: the install needs the network, which the installer's welcome page requires. By
+NVIDIA's generation, the ISO's chwd (1.25.0) chooses:
+
+- Turing (RTX 20 and GTX 16) and every later card, the RTX 50 series among them:
+  `nvidia-open-dkms`, NVIDIA's open kernel modules, prebuilt for each CachyOS kernel installed
+  (`linux-cachyos-nvidia-open`), with `nvidia-utils` and NVIDIA's libraries;
+- Maxwell, Pascal and Volta (the ids in chwd's `nvidia-580.ids`): `nvidia-dkms-580xx`, NVIDIA's
+  closed 580xx driver, which DKMS builds;
+- Kepler (`nvidia-470.ids`): `nvidia-dkms-470xx`, NVIDIA's closed 470xx driver;
+- Fermi and older (`nouveau.ids`): `nouveau`, the base's choice, unchanged.
+
+The driver packages of the first three, `nvidia-utils`, `nvidia-580xx-utils` and
+`nvidia-470xx-utils`, each blacklist nouveau and nova (`/usr/lib/modprobe.d/`, read from the
+repositories' packages on 2026-12-08), so nouveau stays off the installed system wherever chwd
+installs NVIDIA's driver. On that driver sway shows a swaynag bar saying that proprietary GPU
+drivers are not supported, unless `SWAY_UNSUPPORTED_GPU=true` is set, which reimsos-settings'
+`/etc/profile.d/reimsos-session.sh` does on every machine.
+
+No machine with an NVIDIA card has run the install. `os/check-chwd.sh`, in the release's Reims OS
+job, checks the ISO's own chwd and profiles: chwd's choice for fake cards (a PCI tree of its own
+in a mount namespace, the chassis read as a desktop's), which must be `nvidia-open-dkms` for a
+Turing card and a 50-series card, with what a Pascal card and a Fermi card get printed; that the
+open profile's packages, with the modules of the kernels the installed system has when chwd runs
+(`linux-cachyos` and `linux-cachyos-lts`, which `reimsos-kernels` removes after it), resolve in
+the repositories on the build's day; and that `linux-cachyos-nvidia-open`'s `nvidia.ko` is built
+for the ISO's kernel (its vermagic), so a kernel update whose module is not yet built fails the
+job.
 
 ## The Rust library
 

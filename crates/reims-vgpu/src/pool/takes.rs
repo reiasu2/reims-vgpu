@@ -25,6 +25,10 @@
 //! (below, "Zeros ahead"). A piece's source says nothing of its block's bytes as it hands it
 //! out, so every other byte of a carve is zeroed at its take.
 //!
+//! A take the pool's range holds no room for, no free address of the range holding a block of its
+//! length, is refused before its worker asks the source for a block
+//! ([`super::FULL_REFUSED_BYTES_CODE`]; the pool's module doc, "Growth").
+//!
 //! Each answered take's wait, from its carry-out to its answer, is counted by its cause
 //! ([`super::TAKE_WAIT_CODES`]): behind its context's earlier takes (its worker's start among
 //! them), for a piece of its own, and its worker's zeroing, which for a piece of its own runs
@@ -116,12 +120,12 @@ use reims_vgpu_vulkan::answer::count_kind_by;
 use reims_vgpu_vulkan::core::trace;
 
 use super::{
-    Error, Live, Mapped, MemoryClass, MonoTime, Own, OwnTake, Piece, PieceKeep, Placed, Shared,
-    State, TAKE_CLAIM_WAIT_MAX_NS_CODE, TAKE_CLAIM_WAIT_NS_CODE, TAKE_CLAIM_WAITS_CODE,
-    TAKE_WAIT_CODES, TAKE_WAITS_CODE, TAKE_ZERO_PREZEROED_BYTES_CODE, TAKE_ZEROED_BYTES_CODE,
-    ZERO_HOLD_LONG, ZERO_HOLD_MAX_NS_CODE, ZERO_HOLD_PART_MAX_NS_CODES, ZERO_HOLDS_LONG_CODE,
-    ZERO_LONG_HOLD_PART_NS_CODES, ZERO_WRITE_MAX_NS_CODE, ZERO_WRITE_NS_CODE,
-    ZEROED_AHEAD_BYTES_CODE,
+    Error, FULL_REFUSED_BYTES_CODE, Live, Mapped, MemoryClass, MonoTime, Own, OwnTake, Piece,
+    PieceKeep, Placed, Shared, State, TAKE_CLAIM_WAIT_MAX_NS_CODE, TAKE_CLAIM_WAIT_NS_CODE,
+    TAKE_CLAIM_WAITS_CODE, TAKE_WAIT_CODES, TAKE_WAITS_CODE, TAKE_ZERO_PREZEROED_BYTES_CODE,
+    TAKE_ZEROED_BYTES_CODE, ZERO_HOLD_LONG, ZERO_HOLD_MAX_NS_CODE, ZERO_HOLD_PART_MAX_NS_CODES,
+    ZERO_HOLDS_LONG_CODE, ZERO_LONG_HOLD_PART_NS_CODES, ZERO_WRITE_MAX_NS_CODE, ZERO_WRITE_NS_CODE,
+    ZEROED_AHEAD_BYTES_CODE, first_fit,
 };
 
 /// A block's alignment and its length's granule: 64 KiB, the wire's `RGFX_POOL_BLOCK_ALIGN`.
@@ -416,8 +420,11 @@ enum Grown {
     /// own where it asked for one; how long its worker zeroed it for, where it zeroed it while
     /// the host mapped the piece; and how long the source's takes of its blocks took.
     At(u64, u64, Option<Duration>, Option<Duration>, Duration),
-    /// The pool has no room for it.
+    /// The pool has no room for it: the source refused its block, or the block was not one the
+    /// host maps.
     NoRoom,
+    /// The pool's range holds no room for its block ([`super::PoolConfig::sized`]).
+    Full,
     /// The take ended unanswered: its context closed, the device was reset or released.
     Stale,
 }
@@ -1054,6 +1061,31 @@ impl Shared {
                     idle_since = (self.now)();
                     continue;
                 }
+                Grown::Full => {
+                    // The pool's first with a line, every one counted by the byte.
+                    let first = !std::mem::replace(&mut st.full_logged, true);
+                    MutexGuard::unlocked(&mut st, || {
+                        if first {
+                            let bound = match self.guest_ram.map(|ram| ram >> 20) {
+                                Some(mib) => format!("at most the guest's {mib} MiB of RAM"),
+                                None => "the GPU's memory heaps".to_owned(),
+                            };
+                            log::warn!(
+                                "pool: the Shared pool's {} MiB of guest addresses at {:#x}, \
+                                 {bound}, hold no room for context {context}'s block of {} \
+                                 bytes: the take is refused, and every later one counted \
+                                 ({FULL_REFUSED_BYTES_CODE})",
+                                self.range.physical_length >> 20,
+                                self.range.physical_address,
+                                job.len
+                            );
+                        }
+                        count_kind_by(FULL_REFUSED_BYTES_CODE, job.len);
+                        (job.answer)(None);
+                    });
+                    idle_since = (self.now)();
+                    continue;
+                }
                 Grown::Stale => {
                     idle_since = (self.now)();
                     continue;
@@ -1124,7 +1156,8 @@ impl Shared {
     /// take waits for its allocation, and hands it to the pool's thread to place. Where the
     /// pool's thread carved the take at the piece's first byte, zeroes the carve while the host
     /// maps the piece and waits for its map; otherwise waits for its place and the host's map and
-    /// carves again; until a carve is mapped, no piece comes, or the take is stale. Where the
+    /// carves again; until a carve is mapped, no piece comes, the pool's range holds no room for
+    /// the block, before the source is asked or at its place, or the take is stale. Where the
     /// zeroer's claimed chunk alone keeps it out, it waits for the chunk's write instead, counted
     /// (the module doc's "Zeros ahead").
     fn carve_grown(
@@ -1157,6 +1190,12 @@ impl Shared {
                 // The zeroer claims nothing until the take is carved, with the lock held from here.
                 st.claim_waits = st.claim_waits.saturating_sub(1);
                 continue;
+            }
+            if first_fit(self.range, &st.pieces, len).is_none() {
+                // The range holds no room for a piece of its length: refused with no block of
+                // the source's. A block taken past here may still find the range full at its
+                // place, filled while the source made it, and goes back ([`Placed::Full`]).
+                return Grown::Full;
             }
             asked = asked.or_else(|| Some((self.now)()));
             let Some(source) = st.source.clone() else {
@@ -1204,8 +1243,9 @@ impl Shared {
                 self.changed.wait(st);
             };
             let piece = match placed {
+                Placed::Full if st.stands(context, life) => return Grown::Full,
                 Placed::Nowhere if st.stands(context, life) => return Grown::NoRoom,
-                Placed::Nowhere => return Grown::Stale,
+                Placed::Full | Placed::Nowhere => return Grown::Stale,
                 Placed::At(piece, None) => piece,
                 Placed::At(piece, Some(serial)) => {
                     // Carved at its piece's first byte: zeroed while the host maps the piece, and
