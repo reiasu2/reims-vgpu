@@ -83,19 +83,17 @@ and the window still doesn't open.
 ## On an NVIDIA GTX 10-series GPU on Windows, a VM's window could freeze while it starts
 
 People with a GTX 1050 and a GTX 1070 Max-Q on Windows reported that the VM's window stopped
-changing partway through the VM's start. The GPU stopped working ("device lost") while
-reims-vgpu wrote the guest's screen into the window, and the window couldn't draw again until the
-VM was stopped and started again.
+changing about 2 seconds after it opened. The GPU stopped working ("device lost"), and the window
+couldn't draw again until the VM was stopped and started again.
 
-reims-vgpu used to copy the guest's screen into the window. It now draws it into the window instead,
-on every GPU. We don't know yet whether that fixes it. On December 9, a person with a GTX 1070 Max-Q
-and NVIDIA's driver 581.29 reported that the device was still lost about 2 seconds after the window
-opened, while the guest's screen was being drawn into the window. Their build was made by another
-project from our code of December 7, which has this change, with changes of its own to the drawing
-code. Nobody has told us yet how our own build does on one of these GPUs.
+As far as their logs show, the device was lost while the window's frames were presented on a
+second queue of the GPU, apart from the queue the guest's graphics ran on. Builds from December 10
+on send the guest's graphics, the window's drawing and the window's presents all to one queue, on
+every GPU. On December 10, a person with a GTX 1070 Max-Q built our code of that day and reported
+that the device is no longer lost.
 
-We don't have one of these GPUs to test on. If you have one and run our build, please tell us what
-happens, with the log.
+We don't have one of these GPUs to test on. If yours still loses the device with a build from
+December 10 on, please tell us what happens, with the log.
 
 `REIMS_VGPU_READBACK_PRESENT` and `REIMS_VGPU_FORCE_SCANOUT_DRAW` are gone, and setting them does
 nothing. Before they went, setting both kept the GPU from writing into the window at all: each
@@ -342,10 +340,17 @@ screen. In our tests on a 120 Hz screen, a fresh guest disk started at 60 Hz in 
 and the next start of one of those disks ran at 120 Hz; that second part rests on one pair of
 boots. Switching the guest's display to 120 Hz takes effect at once. To have it start at your
 screen's rate, set the VM's refresh rate to it (`reims-ctl set NAME --refresh-rate 120`), and
-the guest is offered that one rate alone. macOS may then start at a smaller size. In our tests on
-a 3840x2400 screen at 120 Hz, a fresh guest disk started at 1680x1050, scaled up to fill the
-window, in all three boots, and macOS didn't list the full 3840x2400 size at 120 Hz. You can
-pick another size, such as 1920x1200, in Displays settings.
+the guest is offered that one rate alone.
+
+On a screen 3840 pixels or more wide or tall, offering only rates above 119 Hz also changes the
+size the guest starts at, since macOS picks the starting size. The first time such a guest's disk
+starts, macOS starts it one size down, in HiDPI, and doesn't list the screen's full size at 1:1.
+In our tests with a macOS 26 guest on a 3840x2400 screen, with the VM's refresh rate set to 120,
+a fresh guest disk started at 1680x1050 HiDPI (drawn at 3360x2100 pixels and scaled up to fill
+the window) in all three boots, and 3840x2400 at 1:1 wasn't listed. You can still pick 1920x1200
+HiDPI at 120 Hz in Displays settings, which draws with all of the screen's 3840x2400 pixels. With
+the refresh rate set to 60 on the same screen, a fresh guest disk started at 1920x1200 HiDPI, and
+3840x2400 at 1:1 was listed.
 
 A rate that doesn't divide your screen's rate evenly also judders a little: at 50 Hz on a 120 Hz
 screen, each frame stays up for two or three of the screen's refreshes in turn. Rates that divide

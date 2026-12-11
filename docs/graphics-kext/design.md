@@ -238,10 +238,13 @@ Stages:
    `gpuResourceID`, and the host pins them in metal2vulkan's own Metal
    address space. Creating a buffer then needs no round trip, and argument
    buffers need no patching. A pin lies where the guest picked it while a
-   block the host knows holds its range; one no known block holds is made at
-   the driver's own device address, which the guest's GPU work then sees in
-   place of its pick, counted (`reims-vgpu-vulkan`'s `rt_platform::buffer`,
-   "A pinned address").
+   block the host knows holds its range and is the process's own: a Private
+   block the process took, which the host names to the platform, or the block
+   whose mapping holds a no-copy buffer's bytes. Any other is made at the
+   driver's own device address, which the guest's GPU work then sees in place
+   of its pick, counted, so no process's object is a range of another's
+   block, whatever address it picked (`reims-vgpu-vulkan`'s
+   `rt_platform::buffer`, "A pinned address").
 7. **Contexts.** Every guest process that opens the device is a context, with
    its own resources, queues, and slices of the address and ID spaces.
    Sharing across contexts (IOSurfaces, shared events, shared textures) is
@@ -4086,11 +4089,13 @@ sampled through a texture over its pixels in the pages' import below, in
 place. A mode whose height is less than two rows from the window's ratio fills
 the window, and the pointer maps through the image as at any mode
 (`reims-vgpu`'s `graphics/sink.rs`, "Sizes"; the window crate's `geometry`).
-At the first mode the draw is the copy it was. The host presents the
-scanout buffer to the display's window at each refresh while the window shows
-no presented surface, with no dirty log: the scanout shows only at boot and in
-recovery, where its full cost is paid for the simpler design (owner,
-2026-11-07). The GPU reads the buffer in place: the host
+At the first mode the draw is the copy it was. While the window shows no
+presented surface, the host presents the scanout buffer to the display's
+window at a refresh only where its dirty log of the scanout's pages says the
+guest wrote them since the refresh before (`scanout_written`, docs/api.md,
+"The scanout's watch"), and at every refresh on a host that cannot tell; an
+accelerated desktop keeps no log (owner, 2026-12-09). The GPU reads the buffer
+in place: the host
 pages under the scanout are imported at its first draw, and again only when
 the guest moves the scanout or changes its size, so no copy is made on the way
 to the window, and no other page of the region is pinned for it. While vblank is
@@ -5882,9 +5887,9 @@ answer in time does. A close never answered, or refused, keeps it for good.
 guest picks, unique per device; the host keeps an `ObjId` → `Platform` handle
 table (handles are refcounted in core, `clone_ref`/`Drop`). The guest also
 picks buffer/texture/heap GPU addresses and resource IDs, and the host pins
-them where a block it knows holds the range; a pin no known block holds is made
-at the driver's device address, counted (section "Addresses and IDs", above). A
-destroy carries the `ObjId` alone; the host drops its handle.
+them where a block of the process's own that it knows holds the range; any other
+pin is made at the driver's device address, counted (section "Addresses and
+IDs", above). A destroy carries the `ObjId` alone; the host drops its handle.
 
 **Rings.** Ring 0 stays the control ring: the framebuffer kext's stage-2
 display commands, and the device-level object lifecycle below, which the
@@ -6394,7 +6399,7 @@ its kext sets that bit and the device took the feature.
   goes back with its pick. Every call into the
   kext first posts the destroys the control ring holds, so the last object's
   destroy goes first. The kext posts `PRIVATE_GIVE` and returns. The host
-  refuses it while an object it holds still lies in the block, answers
+  refuses it while an object of the context's still lies in the block, answers
   `NOT_FOUND` for a block the context does not hold, and otherwise lets the
   block go once every command buffer the host has begun for the context has
   finished. A command buffer posted on a ring and not yet begun is not waited
@@ -7677,14 +7682,17 @@ committed in. The bundle names the order instead, as it posts each buffer:
   and not the session (video/devices.md, "The work starts at once"); an encode
   waits so for its source's writers alone.
 - What will not signal is signalled for it: a buffer stood in for signals from
-  its stand-in, and one with no stand-in from a command buffer of its own on its
-  queue. Where the queue makes no command buffer (the platform out of memory),
-  the host sets the timeline on the CPU, once it has reached what the queue's
-  command buffers committed before signal, so no signal comes before the
-  queue's earlier work. A queue's destroy, or its context's close, signals the
-  last value a buffer waits for of it. A buffer the host has taken that holds no
-  `SURFACE_ORDER` signals where another queue's buffer waits past what the
-  queue has signalled.
+  its stand-in, and one with no stand-in, or whose stand-in the platform refuses
+  before its commit, from a command buffer of its own on its queue. A signal the
+  platform refuses after it was encoded (its buffer's or its stand-in's commit
+  refused) is made so again, though the buffer holds no `SURFACE_ORDER`. Where
+  the queue makes no command buffer (the platform out of memory), or the
+  platform refuses that one too, the host sets the timeline on the CPU, once it
+  has reached what the queue's command buffers committed before signal, so no
+  signal comes before the queue's earlier work. A queue's destroy, or its
+  context's close, signals the last value a buffer waits for of it. A buffer
+  the host has taken that holds no `SURFACE_ORDER` signals where another
+  queue's buffer waits past what the queue has signalled.
 - A queue is known to the order from its create's answer on: the device tells
   the host of it before it answers, so a buffer of another queue that names one
   of its buffers waits for it though the host has yet to make the queue's handle.

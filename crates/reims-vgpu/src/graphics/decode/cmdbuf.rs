@@ -2754,7 +2754,13 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// its values, on the GPU or in the guest, waits for good. `Ok(false)` where there is none,
     /// and the caller posts the failure at once, once the work handed off is done
     /// ([`GraphicsDecoder::wait_for_hand_offs`]): a message too short to name its queue, and a
-    /// queue the process does not hold or that makes no command buffer.
+    /// queue the process does not hold or that makes no command buffer. Where the platform
+    /// refuses the stand-in before its commit (a raise, or a death in its refusal scope, at its
+    /// make, an op's encode, its signal, a handler's add or its commit), its raise is answered,
+    /// and the caller posts the failure at once as where there is none; what a buffer of another
+    /// queue may wait for of it on the GPU is signalled all the same, as for a buffer with no
+    /// stand-in ([`Self::order_release`]): else that wait would last until a later buffer of the
+    /// queue signals, the queue ends or the device resets.
     pub(crate) fn stand_in_for_failed(
         &self,
         device: &P::Device,
@@ -2780,6 +2786,39 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(counts) = self.queue_counts(queue_obj_id) else {
             return Ok(false);
         };
+        let stood_in = refusing(|| self.stand_in(device, &m, ops, names, (queue, counts, drain)));
+        if stood_in.is_err() {
+            // In its turn, as its own signal would have been decided: a signal the stand-in
+            // encoded is decided again, as it was never committed ([`Marks::quiet`]).
+            self.wait_turn();
+            let marks = Some(&*counts.order);
+            if let Err(raise) =
+                self.order_release(device, queue_obj_id, marks, seqno, names, Some(queue))
+            {
+                log::warn!(
+                    target: "reims_vgpu::graphics", kind:% = raise;
+                    "queue {queue_obj_id:#x}'s surface timeline was to be signalled for its \
+                     buffer at seqno {seqno}, whose stand-in was refused, and the signal \
+                     faulted: {raise}"
+                );
+            }
+        }
+        stood_in
+    }
+
+    /// [`Self::stand_in_for_failed`]'s stand-in for the buffer `m`, of `ops`, which `names` the
+    /// order's op or not, on `queue`, whose counts are `counts`, holding `drain` (its context's)
+    /// until its completion handler has run: `Ok(false)` where the queue makes no command buffer,
+    /// with the release of what may be waited for of it made in its stead.
+    fn stand_in(
+        &self,
+        device: &P::Device,
+        m: &RgfxCommandBuffer,
+        ops: &[u8],
+        names: bool,
+        (queue, counts, drain): (&P::CommandQueue, &QueueCounts, Option<Arc<Drain>>),
+    ) -> RaiseResult<bool> {
+        let (queue_obj_id, seqno) = (m.queue_obj_id, m.header.seqno);
         let Some(cb) = queue.command_buffer(ON)? else {
             let marks = Some(&*counts.order);
             self.wait_turn();
@@ -8997,6 +9036,280 @@ mod tests {
         assert_eq!(times, [(140, 5_000_000_000, 5_002_000_000), (141, 0, 0)]);
     }
 
+    /// Metal's command-buffer error of `code`, as a platform gives a failed buffer.
+    fn cb_error_of(code: i64) -> reims_vgpu_vulkan::core::platform::types::NsErrorText {
+        reims_vgpu_vulkan::core::platform::types::NsErrorText {
+            domain: "MTLCommandBufferErrorDomain".to_owned(),
+            code,
+            description: String::new(),
+        }
+    }
+
+    /// The records of whole buffers, each run 2 ms on the platform's clock from 5 s and completed
+    /// as it says: 200 with no error; 201, 202 and 203 with the platform's `Internal` (an innocent
+    /// victim, or a command the platform refused), `OutOfMemory` (memory refused at a use) and
+    /// `InvalidResource` (a texture of `Memoryless` storage used); 204 and 205 with no error of
+    /// the platform's, each having named a texture whose create the host refused, for another
+    /// cause and for memory.
+    fn failing_whole_buffers() -> Vec<RgfxCbComplete> {
+        use super::super::refused::Cause;
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let captured = Arc::new(Mutex::new(Vec::<RgfxCbComplete>::new()));
+        let sink = Arc::clone(&captured);
+        dec.set_completion_sink(Arc::new(move |record| sink.lock().push(record)));
+        // The reference render ops, then a pass whose colour attachment is `texture`.
+        let attaching = |texture: u64| {
+            let mut body = begin_render_body();
+            let color = RgfxRenderPassColorAttachment {
+                texture_obj_id: texture,
+                load_action: 2,
+                store_action: 1,
+                clear_color_bits: [0, 0, 0, 1.0f64.to_bits()],
+                ..RgfxRenderPassColorAttachment::default()
+            };
+            body[size_of::<RgfxRenderPassDesc>()..].copy_from_slice(color.as_bytes());
+            let mut ops = render_ops();
+            ops.extend(op(RGFX_OP_ENCODER_BEGIN_RENDER, &body));
+            ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+            ops
+        };
+        // Textures 9 and 10 stand refused, for another cause and for memory.
+        dec.refuse(9, RGFX_CMD_TEXTURE_CREATE, Cause::Other);
+        dec.refuse(10, RGFX_CMD_TEXTURE_CREATE, Cause::Memory);
+        let mut run = |cb_obj_id: u64, ops: &[u8], ends: Option<i64>| {
+            let message = command_buffer_message(cb_obj_id, cb_obj_id - 100, ops);
+            assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+            let committed = p.world().committed();
+            assert_eq!(committed.len(), 1, "{cb_obj_id}");
+            assert!(
+                p.world()
+                    .set_gpu_times(committed[0], 5_000_000_000, 5_002_000_000)
+            );
+            let (status, failed) = match ends {
+                None => (CommandBufferStatus::COMPLETED, None),
+                Some(code) => (CommandBufferStatus::ERROR, Some(cb_error_of(code))),
+            };
+            assert!(
+                p.world()
+                    .complete(committed[0], status, failed, CompleteOn::Caller)
+            );
+        };
+        run(200, &render_ops(), None);
+        // The platform's errors: an innocent victim or a command the platform refused
+        // (`Internal`), memory refused at a use (`OutOfMemory`), a texture of `Memoryless`
+        // storage used (`InvalidResource`).
+        for (cb_obj_id, code) in [(201, 1), (202, 8), (203, 9)] {
+            run(cb_obj_id, &render_ops(), Some(code));
+        }
+        // A buffer that named a texture whose create the host refused, which the platform
+        // completed with no error of its own.
+        run(204, &attaching(9), None);
+        run(205, &attaching(10), None);
+        captured.lock().clone()
+    }
+
+    /// The record of buffer 206, run from 7 to 9 µs on the platform's clock, whose video
+    /// decode's picture did not land.
+    fn failing_unlanded_decode() -> RgfxCbComplete {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let seen = Arc::new(VideoSeen::default());
+        dec.set_video(Arc::new(FakeVideo(Arc::clone(&seen), p.device())));
+        let captured = Arc::new(Mutex::new(Vec::<RgfxCbComplete>::new()));
+        let sink = Arc::clone(&captured);
+        dec.set_completion_sink(Arc::new(move |record| sink.lock().push(record)));
+        assert_eq!(
+            dec.decode(&device, video_session_create(40).as_bytes())
+                .unwrap(),
+            Ok(())
+        );
+        let buffer = RgfxBufferCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_BUFFER_CREATE,
+                size: size_of::<RgfxBufferCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id: 6,
+            length: 65536,
+            ..RgfxBufferCreate::default()
+        };
+        assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
+        for t in [
+            surface_plane_texture(7, 0, 10, 32, 64, 16),
+            surface_plane_texture(8, 1, 30, 32 + 64 * 16, 32, 8),
+        ] {
+            assert_eq!(dec.decode(&device, t.as_bytes()).unwrap(), Ok(()));
+        }
+        let decode = RgfxVideoOpDecodeH264 {
+            bitstream_buffer_obj_id: 2,
+            bitstream_offset: 16,
+            bitstream_size: 100,
+            luma_texture_obj_id: 7,
+            chroma_texture_obj_id: 8,
+            parameter_sets_size: 0,
+            output_rows: 16,
+        };
+        let pass = RgfxOpVideoPass { session_obj_id: 40 };
+        let mut ops = op(RGFX_OP_ENCODER_BEGIN_VIDEO, pass.as_bytes());
+        ops.extend(op(RGFX_OP_VIDEO_DECODE_H264, decode.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        seen.unlanded.store(true, Ordering::Relaxed);
+        let message = command_buffer_message(206, 106, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let committed = p.world().committed();
+        assert_eq!(committed.len(), 1);
+        assert!(p.world().set_gpu_times(committed[0], 7_000, 9_000));
+        p.world().complete_all(CompleteOn::Caller);
+        captured.lock()[0]
+    }
+
+    /// The record of buffer 207, committed in three parts run from 110 to 120, 125 to 140 and 145
+    /// to 160 on the platform's clock, its second failed with a page fault.
+    fn failing_split_part() -> RgfxCbComplete {
+        let Split {
+            p,
+            mut dec,
+            records,
+            ..
+        } = splitting();
+        let device = p.device();
+        let ops = [render_ops(), render_ops(), render_ops()].concat();
+        let message = command_buffer_message(207, 107, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let parts = p.world().committed();
+        assert_eq!(parts.len(), 3, "committed in its parts");
+        for (part, (start, end)) in parts.iter().zip([(110, 120), (125, 140), (145, 160)]) {
+            assert!(p.world().set_gpu_times(*part, start, end));
+        }
+        let ok = CommandBufferStatus::COMPLETED;
+        assert!(p.world().complete(parts[0], ok, None, CompleteOn::Caller));
+        let failed = CommandBufferStatus::ERROR;
+        assert!(
+            p.world()
+                .complete(parts[1], failed, Some(cb_error_of(3)), CompleteOn::Caller)
+        );
+        p.world().complete_all(CompleteOn::Caller);
+        records.lock()[0]
+    }
+
+    /// A command buffer that ends with an error keeps in its record the GPU times its platform
+    /// gave it, unchanged, whichever layer failed it: an error the platform gives (its runtime's,
+    /// or the platform's own for a buffer its runtime completed), a buffer that named an object
+    /// whose create the host refused, a video decode whose picture did not land, and a buffer
+    /// committed in parts one of whose parts failed (its parts' GPU time summed from its first
+    /// part's start, as a completed one's). This is what Metal answers, measured: a buffer its GPU
+    /// ran and then failed spans the run (an M3 Max under macOS 27.0.1, potluck job m3-max-97117;
+    /// an AMD Radeon Pro 5300M and an Intel UHD Graphics 630 under macOS 26.7.1, m3-max-97118:
+    /// `oracle_failways`, docs/graphics-kext/dgpu-oracle.md, Q54); only a buffer the watchdog
+    /// ended spans 0 (Q8), and the platform gives such a one none. Metal's header names no GPU
+    /// times for an `Error` buffer, so its words decide nothing here: the measurement does.
+    #[test]
+    fn a_failed_buffer_s_record_keeps_the_gpu_times_its_platform_gave() {
+        use reims_vgpu_graphics::wire::RGFX_CB_PAGE_FAULT;
+        let whole: Vec<_> = (failing_whole_buffers().iter())
+            .map(|r| {
+                (
+                    r.cb_obj_id,
+                    r.status,
+                    r.error_code,
+                    r.gpu_start_ns,
+                    r.gpu_end_ns,
+                )
+            })
+            .collect();
+        let ran = (5_000_000_000, 5_002_000_000);
+        assert_eq!(
+            whole,
+            [
+                (200, RGFX_CB_OK, 0, ran.0, ran.1),
+                (201, RGFX_CB_INTERNAL, 1, ran.0, ran.1),
+                (202, RGFX_CB_INTERNAL, 8, ran.0, ran.1),
+                (203, RGFX_CB_INVALID_RESOURCE, 9, ran.0, ran.1),
+                (204, RGFX_CB_INVALID_RESOURCE, 9, ran.0, ran.1),
+                (205, RGFX_CB_INTERNAL, 8, ran.0, ran.1),
+            ],
+            "a failed buffer keeps its GPU run"
+        );
+        let r = failing_unlanded_decode();
+        assert_eq!(
+            (r.cb_obj_id, r.status, r.error_code),
+            (206, RGFX_CB_INTERNAL, 1)
+        );
+        assert_eq!(
+            (r.gpu_start_ns, r.gpu_end_ns),
+            (7_000, 9_000),
+            "an unlanded decode's buffer keeps its GPU run"
+        );
+        // Its parts' GPU time summed from its first part's start, 10 + 15 + 15.
+        let r = failing_split_part();
+        assert_eq!(
+            (r.cb_obj_id, r.status, r.gpu_start_ns, r.gpu_end_ns),
+            (207, RGFX_CB_PAGE_FAULT, 110, 150),
+            "a buffer whose part failed keeps its parts' GPU run"
+        );
+    }
+
+    /// A command buffer whose record tells the guest it failed is counted once, under the code of
+    /// the record's status and code, on each path that fails one: the platform's error, an object
+    /// named whose create the host refused, a video decode whose picture did not land, and a part
+    /// of a buffer committed in parts; one that completed is counted under none
+    /// (`completion::FAILED_CODES`, docs/conventions.md).
+    #[test]
+    fn a_failed_buffer_s_record_is_counted_once_by_its_status_and_code() {
+        use super::super::super::completion::{FAILED_CODES, FAILED_OTHER};
+        let names: Vec<&str> = FAILED_CODES
+            .iter()
+            .map(|&(_, _, name)| name)
+            .chain([FAILED_OTHER])
+            .collect();
+        let counts = || {
+            names
+                .iter()
+                .map(|name| crate::platform::counted(name))
+                .collect::<Vec<_>>()
+        };
+        // What `made` counted under each name.
+        let counted = |made: &dyn Fn() -> Vec<RgfxCbComplete>| {
+            let before = counts();
+            made();
+            let after = counts();
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>()
+        };
+        // `told`'s counts under their names, none under the rest.
+        let only = |told: &[(&str, u64)]| {
+            let mut wanted = vec![0; names.len()];
+            for &(name, k) in told {
+                let at = names.iter().position(|n| *n == name);
+                wanted[at.expect(name)] = k;
+            }
+            wanted
+        };
+        assert_eq!(
+            counted(&failing_whole_buffers),
+            only(&[
+                ("command-buffers-failed-internal", 1),
+                ("command-buffers-failed-out-of-memory", 2),
+                ("command-buffers-failed-invalid-resource", 2),
+            ]),
+            "the platform's errors and the refused objects named, one buffer completed"
+        );
+        assert_eq!(
+            counted(&|| vec![failing_unlanded_decode()]),
+            only(&[("command-buffers-failed-internal", 1)]),
+            "a decode whose picture did not land"
+        );
+        assert_eq!(
+            counted(&|| vec![failing_split_part()]),
+            only(&[("command-buffers-failed-page-fault", 1)]),
+            "a buffer one of whose parts failed, counted once"
+        );
+    }
+
     /// With a scheduled sink, a command buffer gets a submission handler before its completion
     /// handler and its commit, and no scheduled or completed handler; once the platform takes its
     /// work, its `CB_SCHEDULED` goes to the guest at its seqno, ahead of its completion record.
@@ -11278,6 +11591,97 @@ mod tests {
             (IMPORT_END - 0x1_8000, 0x1_0000),
             (PRIVATE_BASE, 0x1_0000),
         ]);
+    }
+
+    /// A pin is a range of a Private block only where its sender holds the block, whatever
+    /// address the guest picked: on the Vulkan platform a context's Private buffer and heap pinned
+    /// in a block it took (`PRIVATE_TAKE`) lie at their pins there, and another context's pinned
+    /// in that block are its own picks, made at rt's own addresses outside the block and counted
+    /// as pins not kept (`rt-gpu-address-unpinned`), so no object of one context is a range of
+    /// another's memory. The block lies at the driver's device address, wherever that is.
+    #[test]
+    fn on_vulkan_a_pin_in_another_context_s_private_block_lies_at_rt_s_own() {
+        use crate::platform::ApiPlatform as _;
+        use reims_vgpu_graphics::wire::{
+            RGFX_CMD_HEAP_CREATE, RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxHeapCreate,
+        };
+        use reims_vgpu_vulkan::core::platform::Platform as _;
+        use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
+        let _pins = CONTEXT_RANGE_PINS.lock();
+        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        let platform = reims_vgpu_vulkan::RtPlatform::process();
+        let device = platform.metal_device(None).unwrap();
+        let mut dec = GraphicsDecoder::new(
+            Arc::clone(&platform),
+            Arc::new(crate::platform::test_region(&*platform, 0x10000)),
+        );
+        let source = platform.block_source(&device).expect("rt's blocks");
+        let clock = Arc::clone(&platform);
+        let now = Box::new(move || clock.clock().now_mono());
+        let ledger = crate::pool::PrivateBlocks::new(Some(source), now);
+        dec.set_private_blocks(ledger.clone());
+        // Context 1's block of 128 KiB, one of rt's Private blocks.
+        let (tx, rx) = std::sync::mpsc::channel();
+        ledger.take(
+            1,
+            0x2_0000,
+            Box::new(move |taken| {
+                let _ = tx.send(taken);
+            }),
+        );
+        let taken = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let (block, len) = taken.expect("answered").expect("a Private block");
+        assert!(len >= 0x2_0000, "{len:#x}");
+        let obj = |context: u64, n: u64| (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+        let private_buffer = |obj_id, at| RgfxBufferCreate {
+            options: 0x20,
+            ..buffer_at(obj_id, at, 0x1000)
+        };
+        let private_heap = |obj_id, at| RgfxHeapCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_HEAP_CREATE,
+                size: size_of::<RgfxHeapCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id,
+            gpu_address: at,
+            size_bytes: 0x4000,
+            options: 0x20,
+            heap_type: 0,
+        };
+        let unpinned = crate::platform::counted("rt-gpu-address-unpinned");
+        dec.set_context(Some(1));
+        let own = private_buffer(obj(1, 1), block + 0x8000);
+        assert_eq!(dec.decode(&device, own.as_bytes()).unwrap(), Ok(()));
+        let own = private_heap(obj(1, 2), block + 0x1_0000);
+        assert_eq!(dec.decode(&device, own.as_bytes()).unwrap(), Ok(()));
+        dec.set_context(Some(2));
+        let other = private_buffer(obj(2, 1), block + 0x1_8000);
+        assert_eq!(dec.decode(&device, other.as_bytes()).unwrap(), Ok(()));
+        let other = private_heap(obj(2, 2), block + 0x1_c000);
+        assert_eq!(dec.decode(&device, other.as_bytes()).unwrap(), Ok(()));
+        dec.set_context(None);
+        assert_eq!(dec.gpu_address_of(obj(1, 1)), Some(block + 0x8000));
+        assert_eq!(dec.gpu_address_of(obj(1, 2)), Some(block + 0x1_0000));
+        let others = [
+            (obj(2, 1), block + 0x1_8000, 0x1000),
+            (obj(2, 2), block + 0x1_c000, 0x4000),
+        ];
+        for (obj_id, pin, length) in others {
+            let at = dec.gpu_address_of(obj_id).expect("made");
+            assert!(
+                at.checked_add(length).is_some_and(|end| end <= block) || at >= block + len,
+                "context 2's {obj_id:#x} pinned at {pin:#x} lies at {at:#x}, in context 1's \
+                 block {block:#x}+{len:#x}"
+            );
+        }
+        assert_eq!(
+            crate::platform::counted("rt-gpu-address-unpinned") - unpinned,
+            2,
+            "context 2's two pins"
+        );
+        drop(dec);
+        ledger.close();
     }
 
     /// The host's own ranges lie outside the guest's GPU addresses: a buffer the host places

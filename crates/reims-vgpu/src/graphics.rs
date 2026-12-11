@@ -257,6 +257,23 @@ pub type GraphicsRouteDoorbellFn = Arc<dyn Fn(u64, u32, Option<RawDoorbell>) -> 
 pub type GraphicsRouteDoorbellPageFn =
     Arc<dyn Fn(u64, u32, u32, Option<RawDoorbell>) -> bool + Send + Sync>;
 
+/// `(display, span)`: with `Some((offset, length))`, whether the guest may have written any of the
+/// `length` bytes at region offset `offset` (display `display`'s scanout: in BAR 2, or in BAR 5
+/// from `RGFX_SCANOUTS_OFFSET`) since the display's last ask, from the host's dirty log of those
+/// pages (QEMU: `DIRTY_MEMORY_VGA` over the scanout's BAR, as QEMU's VGA keeps). The display's
+/// window draws the scanout again at a refresh only where it answers true. The first ask of a
+/// watch starts the host's log and answers true, as does an ask the host cannot tell (QEMU under
+/// WHPX, which tracks no writes); false is a log that saw no write. With `None`, the display's
+/// watch ends, and the host stops its log: the device asks it once the window shows a presented
+/// surface or its panel is off, or the guest blanks the scanout, so an accelerated desktop's
+/// refreshes keep no log, and asks again, starting a new watch, once the window shows the
+/// scanout again. The host ends every watch as the device is released. Called on the display's
+/// refresh thread (`reims-vgpu.graphics-refresh`, `reims-vgpu.graphics-refresh-<i>` for display
+/// `i` from 1), with no lock held that a function of the device's waits for; it must not block
+/// (QEMU takes the log on its main loop, so its answer is the log as the refresh before left it).
+/// Without it, the window draws the scanout again at every refresh while it shows it.
+pub type ScanoutWrittenFn = Arc<dyn Fn(u32, Option<(u64, u64)>) -> bool + Send + Sync>;
+
 /// Whether the device offers `DOORBELL_ASKS`, on which it routes its queues' plain doorbells to
 /// the host ([`GraphicsCallbacks::route_doorbell`]): where the host gives the route function, on
 /// Linux, whose eventfds the queues' threads sleep on and KVM's `ioeventfd` writes. A host on
@@ -327,6 +344,10 @@ pub struct GraphicsCallbacks {
     pub pool_add: Option<PoolAddFn>,
     /// Unmaps a piece of the pool ([`PoolRemoveFn`]); needed with [`GraphicsConfig::pool`].
     pub pool_remove: Option<PoolRemoveFn>,
+    /// Answers whether the guest wrote a display's scanout since its last ask
+    /// ([`ScanoutWrittenFn`]). Without it, every refresh draws the scanout again while the window
+    /// shows it.
+    pub scanout_written: Option<ScanoutWrittenFn>,
 }
 
 /// A graphics device's config.
@@ -1288,6 +1309,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 }
             }));
             let answers = PipelineAnswers::open(gpu_device.pipeline_answers_identity().as_deref());
+            // The contexts' Private blocks, whose blocks the decoder names to the platform as the
+            // ones a sender's pins lie in (`decode::GraphicsDecoder::pin_block`).
+            let private_blocks = {
+                let clock = Arc::clone(&platform);
+                PrivateBlocks::new(block_source, Box::new(move || clock.clock().now_mono()))
+            };
+            decoder.set_private_blocks(private_blocks.clone());
             let control = Arc::new(GraphicsControl {
                 decoders: decoder.decoders(),
                 device: gpu_device,
@@ -1314,10 +1342,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 inline_walk_max: AtomicUsize::new(INLINE_WALK_MAX),
                 inline_walk_alone_max: AtomicUsize::new(INLINE_WALK_ALONE_MAX),
                 shared_pool: pool_ledger,
-                private_blocks: {
-                    let clock = Arc::clone(&platform);
-                    PrivateBlocks::new(block_source, Box::new(move || clock.clock().now_mono()))
-                },
+                private_blocks,
                 create_waits: {
                     let clock = Arc::clone(&platform);
                     create_waits::CreateWaits::new(Box::new(move || clock.clock().now_mono()))
@@ -3056,8 +3081,8 @@ impl<P: Platform> DrawnPresents<P> {
     /// README, "Queues, command buffers and events"); and the draw, which presents the window's
     /// drawable (`rt_window`), is never held in a group, and is scheduled only once its
     /// submission has passed `vkQueueSubmit2` (the README, "Presenting"), so a command buffer
-    /// committed after it goes in a later submission. A second queue, where the device's queue
-    /// family has one, takes only the swapchain's presents. `reims-vgpu-vulkan`'s
+    /// committed after it goes in a later submission. The swapchain's presents go on the device's
+    /// one `VkQueue` too, under the lock every submission of rt's takes. `reims-vgpu-vulkan`'s
     /// `rt_platform::command` test `work_committed_after_a_scheduling_runs_after_it_on_vulkan`
     /// fails where the sink's queue and the guest's stop sharing that order. Where a write of
     /// the surface may go around the queue (the guest's CPU writing the pages or the copy the
@@ -3655,7 +3680,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     }
 
     /// `PRIVATE_GIVE` (`Host::private_give`): not found where context `give.context` holds no
-    /// such Private block, refused at once where a buffer or heap the decoder holds lies in it,
+    /// such Private block, refused at once where a buffer or heap of the context's lies in it,
     /// else answered, and the block freed, once every command buffer of the context the decoder
     /// has begun has finished ([`PrivateBlocks::give`]). A command buffer posted on a ring and
     /// not yet begun is not waited for.
@@ -3665,7 +3690,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         let decoder = self.decoder();
         let given =
             (self.private_blocks).give(give.context, give.gpu_address, give.length, |at, len| {
-                decoder.addresses_in_use(at, len)
+                decoder.addresses_in_use(give.context, at, len)
             });
         match given {
             PrivateGive::NotFound => answer.answer(RGFX_STATUS_NOT_FOUND),
@@ -5848,6 +5873,13 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         self.callbacks.route_doorbell_page.is_some()
     }
 
+    fn scanout_written(&self, display: u32, span: Option<(u64, u64)>) -> bool {
+        self.callbacks
+            .scanout_written
+            .as_ref()
+            .is_none_or(|f| f(display, span))
+    }
+
     fn unroute_doorbell(&self, route: u64, at: DoorbellAt, ring_id: u32) {
         match at {
             DoorbellAt::Register => {
@@ -6826,6 +6858,11 @@ impl Screen for HeadlessScreen {
         *self.shown.scanout.lock() = scanout;
     }
 
+    /// No window draws it: the host's reads read the scanout as they come, with no watch.
+    fn shows_scanout(&self) -> bool {
+        false
+    }
+
     fn present(&self) {}
 
     fn cursor_image(&self, _image: Option<CursorImage>) {}
@@ -6869,6 +6906,10 @@ impl Screen for SharedScreen {
         let (span, at) = (span.unwrap_or(0), trail::Held::at(None, offset));
         trail::record(trail::Kind::Scanout { span }, at);
         self.screen.scanout(scanout);
+    }
+
+    fn shows_scanout(&self) -> bool {
+        self.screen.shows_scanout()
     }
 
     fn present(&self) {
@@ -6968,6 +7009,10 @@ impl Screen for ScreenSlot {
 
     fn scanout(&self, scanout: Option<Scanout>) {
         self.state.lock().screen.scanout(scanout);
+    }
+
+    fn shows_scanout(&self) -> bool {
+        self.state.lock().screen.shows_scanout()
     }
 
     fn present(&self) {
@@ -7233,11 +7278,17 @@ impl Screen for WindowScreen {
         self.window.new_frame();
     }
 
+    /// It shows the scanout while it shows no presented surface (`Presented`) and the display's
+    /// panel is on.
+    fn shows_scanout(&self) -> bool {
+        !self.shown.asleep() && !(self.shows_surface)()
+    }
+
     /// The window draws the scanout again where it shows it; while it shows a presented surface,
     /// or black while the display's panel is off, a refresh draws nothing, and the guest's
     /// presents draw (`Presented`).
     fn present(&self) {
-        if !self.shown.asleep() && !(self.shows_surface)() {
+        if self.shows_scanout() {
             self.window.new_frame();
         }
     }

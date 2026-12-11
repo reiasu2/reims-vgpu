@@ -4,7 +4,8 @@
 //!
 //! One thread per window (`reims-vgpu.window`), started when the window attaches. It waits until
 //! there is something to draw: a new guest frame, a new layout (the window resized, or moved to a
-//! screen of another scale, or the guest set a mode), the window showing again, or a change of
+//! screen of another scale, or the guest set a mode), the window shown again or exposed
+//! ([`Surface::set_visible`]), or a change of
 //! the guest's cursor where the window draws it ([`Window::drawn_cursor`], which each draw hands
 //! the presenter), whose changes alone are drawn at most once a refresh of the window's screen,
 //! where they last put it (`crate::pace`). It draws only
@@ -224,13 +225,17 @@ impl Surface {
         });
     }
 
-    /// Whether the window is shown: nothing is drawn while it is not, and it is drawn again when
-    /// it shows.
+    /// Whether the window is shown: nothing is drawn while it is not, and it is drawn again each
+    /// time it is told it shows, hidden before or not. The UI thread tells it so at the window's
+    /// opening and for a batch of SDL's events whose last show or hide shows it (shown, exposed
+    /// or restored: `crate::sdl::shell::batch_over`), never for another event. An exposure of a
+    /// window that stayed shown is drawn: on X11 with no compositing manager, a window partly
+    /// covered and uncovered must paint the uncovered part again, and nothing else may draw it
+    /// while the guest writes nothing; so is a window hidden or minimized and shown again
+    /// within one batch, whose hide the surface was never told.
     pub(crate) fn set_visible(&self, visible: bool) {
         self.update(|s| {
-            if visible && !s.visible {
-                s.dirty = true;
-            }
+            s.dirty |= visible;
             s.visible = visible;
         });
     }
@@ -523,6 +528,67 @@ mod tests {
         assert!(surface.state.lock().take().is_some());
         surface.close();
         assert!(surface.next(None).is_none());
+    }
+
+    /// A surface shown, laid out with `layout` and drawn once, with no draw left to make.
+    fn drawn_with(layout: Layout) -> Surface {
+        let surface = Surface::new();
+        surface.set_target(a_target());
+        surface.set_layout(layout);
+        surface.set_visible(true);
+        assert!(surface.state.lock().take().is_some(), "the first draw");
+        assert!(surface.state.lock().take().is_none(), "nothing left");
+        surface
+    }
+
+    /// A window resized while the guest presents nothing is drawn at its new size: the new
+    /// layout alone asks for the draw, with no new frame, as the device asks for none while the
+    /// guest's scanout shows and the host's dirty log saw no write
+    #[test]
+    fn a_resized_layout_asks_a_draw_with_no_new_frame() {
+        let surface = drawn_with(a_layout());
+        let resized = geometry::layout((200.0, 120.0), 2.0, Insets::default(), Some((1920, 1080)));
+        assert_ne!(resized, a_layout());
+        surface.set_layout(resized);
+        let work = surface.state.lock().take();
+        assert_eq!(
+            work.map(|w| w.layout),
+            Some(resized),
+            "drawn at the new size"
+        );
+        assert!(surface.state.lock().take().is_none(), "once");
+    }
+
+    /// A window moved to a screen of another scale while the guest presents nothing is drawn at
+    /// that scale: the layout at the new scale alone asks for the draw, with no new frame
+    #[test]
+    fn a_layout_at_another_scale_asks_a_draw_with_no_new_frame() {
+        let surface = drawn_with(a_layout());
+        let rescaled = geometry::layout((100.0, 50.0), 1.5, Insets::default(), Some((1920, 1080)));
+        assert_ne!(rescaled, a_layout());
+        surface.set_layout(rescaled);
+        let work = surface.state.lock().take();
+        assert_eq!(
+            work.map(|w| w.layout),
+            Some(rescaled),
+            "drawn at the new scale"
+        );
+        assert!(surface.state.lock().take().is_none(), "once");
+    }
+
+    /// A window exposed while it stays shown (`SDL_EVENT_WINDOW_EXPOSED` with no hide before it:
+    /// X11 with no compositing manager, where a window partly covered and uncovered must paint
+    /// the uncovered part again) is drawn again with no new frame: the window is told it shows
+    /// ([`crate::sdl::shell::batch_over`]), and that alone asks for the draw
+    #[test]
+    fn an_expose_of_a_shown_window_asks_a_draw() {
+        let surface = drawn_with(a_layout());
+        surface.set_visible(true);
+        assert!(
+            surface.state.lock().take().is_some(),
+            "an expose of a shown window was not drawn"
+        );
+        assert!(surface.state.lock().take().is_none(), "once");
     }
 
     /// A presenter keeping the scale each draw is told.
