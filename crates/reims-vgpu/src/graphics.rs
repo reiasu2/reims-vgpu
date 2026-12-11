@@ -2128,15 +2128,19 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // Any error below returns without unquiescing so partial restores never report success.
             self.quiesce_rings()?;
 
+            let _block_replay = control.private_blocks.hold_block_replay();
+            log::info!("snapshot_load: restoring shared pool");
             match (&self.pool, &snap.shared_pool) {
                 (Some(pool), Some(ps)) => pool.import_snapshot(ps)?,
                 (None, Some(ps)) if !ps.pieces.is_empty() => return Err(Error::HostResources),
                 _ => {}
             }
+            log::info!("snapshot_load: restoring private blocks");
             control
                 .private_blocks
                 .import_snapshot(&snap.private_blocks)?;
 
+            log::info!("snapshot_load: restoring device and surfaces");
             self.device
                 .import_snapshot(&dev_snap)
                 .map_err(|_| Error::InvalidArgument)?;
@@ -2161,6 +2165,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             }
 
             let mut records = snap.live_records;
+            log::info!("snapshot_load: replaying {} records", records.len());
             records.sort_by_key(|r| r.seq);
             for rec in &records {
                 control.replay_record(rec)?;

@@ -752,7 +752,7 @@ mod tests {
         }
 
         // Pinned heaps.
-        let block = (device.rt()).take_block(rt::MemoryClass::Shared, size);
+        let block = (device.rt()).take_local_block(rt::MemoryClass::Shared, size);
         let block = block.expect("a Shared block");
         let block_at = device.known_blocks().know(block.clone());
         let block_at = block_at.expect("a taken block's address");
@@ -1089,7 +1089,7 @@ mod tests {
             let size = (align + size).next_multiple_of(HEAP_PAGE);
             let pinned = 11 * GUEST_HEAP_ALIGN;
             let len = GUEST_BLOCK.max(pinned + size);
-            let block = (device.rt()).take_block(rt::MemoryClass::Private, len);
+            let block = (device.rt()).take_local_block(rt::MemoryClass::Private, len);
             let block = block.expect("a Private block");
             assert!(
                 block.offset.is_multiple_of(worst),

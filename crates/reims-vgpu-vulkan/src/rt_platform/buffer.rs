@@ -1527,7 +1527,7 @@ pub(super) fn take(
     class: rt::MemoryClass,
     length: u64,
 ) -> Result<rt::Block, NilCause> {
-    match device.rt().take_block(class, length) {
+    match device.rt().take_local_block(class, length) {
         Ok(block) => {
             if class == rt::MemoryClass::Private {
                 let gauges = device.rt().counters().gauges();
@@ -3687,8 +3687,8 @@ mod tests {
         // Pins in known blocks: a buffer with no bytes there is a range of the one its descriptor
         // names (`pin_block`), its class's; the pin's address alone names none, so one that names
         // no block, or another, lies at rt's address, counted.
-        let shared = (device.rt()).take_block(rt::MemoryClass::Shared, 0x10000);
-        let private = (device.rt()).take_block(rt::MemoryClass::Private, 0x10000);
+        let shared = (device.rt()).take_local_block(rt::MemoryClass::Shared, 0x10000);
+        let private = (device.rt()).take_local_block(rt::MemoryClass::Private, 0x10000);
         let (shared, private) = (
             shared.expect("a Shared block"),
             private.expect("a Private one"),
@@ -4309,7 +4309,7 @@ mod tests {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let on = OnFault::Return;
-        let block = (device.rt()).take_block(rt::MemoryClass::Private, 0x10000);
+        let block = (device.rt()).take_local_block(rt::MemoryClass::Private, 0x10000);
         let block = block.expect("a Private block");
         let known = device.known_blocks().clone();
         let block_at = known.know(block.clone()).expect("a taken block's address");
@@ -4420,8 +4420,8 @@ mod tests {
 
     /// A take that no free range fits makes its allocation on its own thread, which the device's
     /// `BlockMappings` counts there ([`pool_allocations_here`]), on the GPU the test holds: a
-    /// take of 64 KiB lands in the Shared allocation the device made as it was made, and makes
-    /// none; one of 40 MiB, longer than the pool's 16 MiB allocations, makes one of its own on
+    /// take of 64 KiB lands in a warmed process-local Shared allocation, and makes none;
+    /// one of 40 MiB, longer than the pool's 16 MiB allocations, makes one of its own on
     /// the thread that takes it, and none on any other.
     #[test]
     fn a_take_counts_the_pool_s_allocation_it_made_on_its_own_thread_on_vulkan() {
@@ -4433,6 +4433,9 @@ mod tests {
             let made = pool_allocations_here() - before;
             (block.expect("a Shared block"), made)
         };
+        // Replayable reserves cannot serve host-only takes. Warm the local pool first,
+        // keeping the block live so the next take must reuse its remaining free range.
+        let (warm, _) = taken(64 << 10);
         let (small, made) = taken(64 << 10);
         assert_eq!(made, 0, "a take a free range fits makes no allocation");
         let here = pool_allocations_here();
@@ -4444,7 +4447,7 @@ mod tests {
             (1, here),
             "a long take makes its allocation on its own thread, counted there alone"
         );
-        drop((small, long));
+        drop((warm, small, long));
     }
 
     /// On a device the platform made under a host-memory limit

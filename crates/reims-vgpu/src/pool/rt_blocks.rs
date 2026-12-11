@@ -89,6 +89,10 @@ impl Knowing for reims_vgpu_vulkan::rt_platform::KnownBlocks {
 }
 
 impl BlockSource for RtBlocks {
+    fn hold_block_replay(&self) -> Option<Box<dyn Send>> {
+        Some(Box::new(self.device.rt().hold_block_replay()))
+    }
+
     /// rt's block of `class` at least `len` long, known from now. Err: [`BlockError::Length`] past
     /// the device's largest block (rt's `Limit::BlockLen`); [`BlockError::OutOfMemory`] for rt's
     /// every other answer: its other limits, a device out of memory or lost, or one quiesced; and
@@ -187,7 +191,10 @@ impl BlockSource for RtBlocks {
             .device
             .rt()
             .take_block_replayed(rt_cap)
-            .map_err(|_| BlockError::OutOfMemory)?;
+            .map_err(|error| {
+                log::error!("pool: replay of {cap:?} failed: {error}");
+                BlockError::OutOfMemory
+            })?;
         let Some(gpu_address) = block.gpu_address else {
             let _ = self.device.rt().release_block(block);
             return Err(BlockError::OutOfMemory);
@@ -217,7 +224,7 @@ impl BlockSource for RtBlocks {
         }
         let rt = self.device.rt();
         let stage = rt
-            .take_block(rt::MemoryClass::Shared, len)
+            .take_local_block(rt::MemoryClass::Shared, len)
             .map_err(|_| BlockError::OutOfMemory)?;
         let res = (|| -> Result<Vec<u8>, BlockError> {
             let src_buf = rt
@@ -265,7 +272,7 @@ impl BlockSource for RtBlocks {
         }
         let rt = self.device.rt();
         let stage = rt
-            .take_block(rt::MemoryClass::Shared, len)
+            .take_local_block(rt::MemoryClass::Shared, len)
             .map_err(|_| BlockError::OutOfMemory)?;
         let res = (|| -> Result<(), BlockError> {
             let ptr = stage.contents.ok_or(BlockError::OutOfMemory)?;

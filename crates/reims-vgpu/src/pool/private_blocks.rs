@@ -267,6 +267,10 @@ pub(crate) struct PrivateBlocks {
 }
 
 impl PrivateBlocks {
+    pub(crate) fn hold_block_replay(&self) -> Option<Box<dyn Send>> {
+        self.inner.source.as_ref()?.hold_block_replay()
+    }
+
     /// A ledger with no block held, whose blocks are `source`'s, or the host's picks where it
     /// has none, its takes timed on `now`.
     pub(crate) fn new(source: Option<Arc<dyn BlockSource>>, now: PoolNow) -> PrivateBlocks {
