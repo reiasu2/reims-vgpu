@@ -525,7 +525,14 @@ is its transport:
   pixel per host point,
   shrunk to fit the screen; then the window keeps the size the person gives
   it, and the display offers the guest that size in pixels at the host
-  screen's rate. On a KDE Wayland desktop of 3840x2160 at 2.1x, 1829x1029
+  screen's rate. An entry may be a shape, `<width>:<height>`
+  (`resolution=16:9,,2560x1440` keeps display 0's window at 16:9 and leaves
+  display 1's free): the window takes sizes in whole steps of the shape
+  alone (16:9's step is 32x18 pixels), opening at the largest at most 1080
+  pixels high, and with no window the display's mode is that size. A shape
+  whose step is more than `RVG_WINDOW_RATIO_STEP_MAX` (256) pixels either
+  way is refused at realize (43:18 steps by 688x288). On a KDE Wayland
+  desktop of 3840x2160 at 2.1x, 1829x1029
   points, `resolution=1280x720` opened the window at 1280x720 points, and a
   macOS 26.7.2 guest ran 2688x1512; `2560x1440` and the default opened it
   shrunk to 1744x981 points, the guest at 3662x2039 (**measured**). Its
@@ -874,8 +881,11 @@ mapping, which no kernel pin takes:
     and through dma-bufs past that.
   - It binds no several dma-bufs behind one buffer (rt's `dma_buf_granule`
     is `None`, read as the device is made), so a view more than one dma-buf
-    holds (udmabuf's defaults: 1,024 runs, 64 MiB) is mapped from its files
-    from the first (`vm.rs`, `past_one_dma_buf`).
+    holds (udmabuf's defaults: 1,024 runs, and 64 MiB on Linux 7.2, no byte
+    limit from 7.3) is mapped from its files from the first (`vm.rs`,
+    `past_one_dma_buf`), counted with the most runs of one at the end of
+    each `rt-diag import-paths` line (`views from files as too large N
+    (most M runs)`).
 - **ANV** imports a view's pages as a dma-buf of the files behind them from
   metal2vulkan d122da6ae3 on: rt takes the first type the query offers that is
   listed, device-local, host-visible and host-coherent, type 1 on the Iris
@@ -884,7 +894,7 @@ mapping, which no kernel pin takes:
   file's pages too, so a view of one run goes by its pointer, held as
   below. It binds no several dma-bufs behind one buffer either, so a view
   more than one dma-buf holds is mapped from its files from the first and
-  imported by its pointer (`vm.rs`, `past_one_dma_buf`).
+  imported by its pointer (`vm.rs`, `past_one_dma_buf`), counted as above.
 - **An import whose pages cannot be mapped so**, within 8,192 mappings of
   the budget, or whose pointer and dma-buf rt both refuse, is made over a
   copy: a Shared block of rt's own that holds the pages' bytes, synced by
@@ -963,10 +973,38 @@ one 1920x1080 display on an RTX 3090 host, where every import is host
 memory: at the idle desktop, 829 imports, the largest 63.3 MiB, 19 of more
 than 1024 runs of file pages and the most 16,201 (4 KiB pieces); with Safari
 open on wikipedia.org, 4,551 imports and 29 of more than 1024 runs. At
-udmabuf's defaults (1024 runs, 64 MiB) the 16,201-run import is 16 chunks. On
-a Radeon 780M at those defaults the same guest cold-boots to its desktop, and
-Safari loads wikipedia.org and quits, with none of 5,119 dma-buf requests
-refused: 5,095 took one dma-buf, and the rest 2 to 16.
+udmabuf's defaults (1024 runs, and 64 MiB on Linux 7.2, the oldest the device
+runs on, no byte limit from 7.3: `size_limit_mb` is `INT_MAX` there, read in
+upstream `drivers/dma-buf/udmabuf.c`) the 16,201-run import is 16 chunks, cut
+by `list_limit` alone. On a Radeon 780M at its kernel's defaults the same
+guest cold-boots to its desktop, and Safari loads wikipedia.org and quits,
+with none of 5,119 dma-buf requests refused: 5,095 took one dma-buf, and the
+rest 2 to 16.
+
+### Linux hosts: udmabuf's `list_limit`
+
+ANV binds no several dma-bufs behind one buffer (above), so a view of guest
+pages in more runs than udmabuf's `list_limit` is mapped from its files and
+imported by its pointer, and where the view is a surface's pages, each make
+of a texture in place over that import copies the bytes under the texture
+out and back (a restoring make,
+`crates/reims-vgpu-vulkan/src/rt_platform/device.rs`, "Its restoring makes'
+waits"). **Measured** on an Iris Xe (Mesa 26.2.6's ANV, Linux
+7.3.1-1-cachyos) with a colour-grading benchmark of about 153 s in an x86-64
+macOS 26.7.2 guest, two runs at each limit, alternated (potluck job
+`m3-max-96592`, 2026-12-09). At the kernel's default of 1,024, the guest's
+14 to 15 MiB window surfaces, each in more than 1,024 runs, were imported by
+their pointer. In each run, boot included, 206 and 196 restoring makes
+copied 4.07 and 3.44 GB, waited 3.15 and 2.86 s for the GPU work ahead of
+them, and spent 2.56 and 2.01 s in their spans (1.3 to 1.7% of the
+benchmark's time), and QEMU held up to 36,563 mappings. At 32,768 ANV took
+each of those surfaces as one dma-buf, refusing none: 82 and 53 restoring
+makes copied 60 MB a run and spent 0.11 and 0.06 s in their spans, and QEMU
+held up to 1,871 mappings. The benchmark's time and frame rate stayed the
+same (152 to 154 s, 3.9 to 4.0 frames a second at either limit): the GPU's
+work bounds it. The library reads the limit as the host has it and asks no
+host to change it. Reims OS sets it to 32,768 at each start
+(`os/pkg/reims-vgpu/PKGBUILD`).
 
 ### Linux hosts: Intel GPUs without a shared last-level cache
 
@@ -3970,11 +4008,21 @@ lacks the patch.
   `XYZ2Blend` that came a swap before its `Src2XYZ` (14.6.1's login, not at
   every boot; ReimsGraphics' `set_block`, RgfxMobileICC.hpp). The cursor's
   layer 1 logs none where the host converts the cursor (`CURSOR_COLOR`); the
-  read counts only where the log printed its header. `amfi-refuse`: last of the guest's checks,
-  a copy of `/usr/bin/true` signed ad hoc with `com.apple.rootless.install`
+  read counts only where the log printed its header. `amfi-refuse`: last of
+  the guest's checks before the power-off, a copy of `/usr/bin/true` signed
+  ad hoc with `com.apple.rootless.install`
   is killed by AMFI (exit 137), its refusal passing through RgfxGate's
   signature hook, and 5 s later `kern.bootsessionuuid` is still the
-  login's. `screen`: QMP's screendump at the end (`screen.png`, else
+  login's. `poweroff`: last, after the screendump, the guest's own `sudo
+  shutdown -h now` over SSH, then QMP's `SHUTDOWN` event with the reason
+  `guest-shutdown` within 60 s under HVF and KVM, 300 s under TCG, after which
+  QEMU exits; QEMU is stopped only after the wait. A run ended by QMP's quit
+  alone would pass a guest that never powers off ([lessons.md](lessons.md)).
+  The 60 s are over 5 times the slowest power-off measured of our own guests,
+  x86-64 macOS's `shutdown -h now` in 6 to 11 s; an arm64 guest's on Ambrosia
+  has not been measured. A failure names the wait and QMP's status at its end,
+  and `firmware/ambrosia/check-boot-test.py` tests the wait against a QMP
+  server of its own. `screen`: QMP's screendump at the end (`screen.png`, else
   `screen.ppm`) is not one colour or nearly so: its commonest colour covers
   at most 90% of it, and it has 1024 distinct colours or more. A desktop
   that WindowServer composites empty is one colour while it still presents,

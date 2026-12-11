@@ -175,19 +175,31 @@ GitHub releases, each day at 08:00 UTC, from master's head:
 - Each release has an archive per platform, `reims-vgpu-<version>-<platform>.tar.gz` (a `.zip` on
   Windows) for `linux-x86_64`, `linux-arm64`, `macos-arm64` and `windows-x86_64`, and
   `SHA256SUMS`. An archive is what `scripts/install-ctl.sh` installs on that platform's GitHub
-  runner: `bin/` (reims-ctl, reims-restore, and reims-util where x86-64 VMs run) and `qemu/`, the
-  QEMU build with reims-vgpu's device, without the headers, static libraries and pkg-config files
-  its install holds for builds, which reims-ctl runs from beside its `bin/`
-  (`crates/reims-ctl/src/install.rs`, `packed_qemu`). `VERSION` names the commit and
-  vendor/qemu's, and `THIRD-PARTY.txt` lists what is not ours (on Windows, the MSYS2 packages
-  whose DLLs QEMU loads, with their licence texts in `third-party/`: each package's own, or where
-  it installs none, our copies of the texts its licence names, from `LICENSES/` and
-  `.github/third-party/`) and what the programs need from the system.
+  runner, on Linux in Debian 13's container: `bin/` (reims-ctl, reims-restore, and reims-util
+  where x86-64 VMs run) and `qemu/`, the QEMU build with reims-vgpu's device, without the headers,
+  static libraries and pkg-config files its install holds for builds, which reims-ctl runs from
+  beside its `bin/` (`crates/reims-ctl/src/install.rs`, `packed_qemu`). Beside them, at their
+  paths in the checkout, is the guest's side that reims-ctl embeds, as files: the kext sets
+  `guest/prebuilt/` and `guest/prebuilt-arm64e/`, and the option ROM
+  `firmware/prebuilt/ReimsGraphics.rom` with its record, `ReimsGraphics.toml`. `VERSION` names the
+  commit and vendor/qemu's, and `THIRD-PARTY.txt` lists what is not ours (on Windows, the MSYS2
+  packages whose DLLs QEMU loads, with their licence texts in `third-party/`: each package's own,
+  or where it installs no licence text, our copies of the texts its licence names, from
+  `LICENSES/` and `.github/third-party/`) and what the programs need from the system.
+- The Linux archives need glibc 2.41, Debian 13's, or a newer one (`release.sh`'s `GLIBC_FLOOR`),
+  and the libraries of Debian 13 or newer ones: they are built in Debian 13's container, and
+  linked against its libraries. The check of an archive fails where one of its ELF files does
+  not load in that container, a library, version or symbol it names missing (`ldd -r`), or needs
+  a newer glibc. QEMU is built against Debian 13's SPICE server, 0.15, and libslirp, 4.8. It
+  leaves out the SPICE server 0.16's multi-plane GL scanout (`spice_qxl_gl_scanout2`), which
+  only `-spice gl=on` reaches and reims-ctl never passes, and polls libslirp's sockets through
+  4.8's calls by file descriptor, which 4.9's calls by socket replace (`net/slirp.c`): on Linux,
+  a socket is its file descriptor.
 - Each release also has Reims OS's installer ISO, `reimsos-<version>-x86_64.iso`, and its package
   list, `reimsos-<version>-x86_64.pkgs.txt`, which `SHA256SUMS` covers too. The Reims OS job builds
   them from the same commit, in Arch Linux's container: Reims OS's packages (`os/build-pkgs.sh`),
   whose reims-vgpu is a build of the commit of its own against Arch Linux's libraries (the Linux
-  archive links Ubuntu's), and the ISO that carries them (`os/build-iso.sh`), which must stay
+  archive links Debian's), and the ISO that carries them (`os/build-iso.sh`), which must stay
   under 2 GiB, the most a release takes in one file. The job then boots each of the ISO's UEFI
   entries and its BIOS entry in a VM with KVM (`os/check-boot.sh`, below), and a failed check
   fails it; where the runner gives no KVM, the job fails without booting. It also checks what the
@@ -198,8 +210,10 @@ GitHub releases, each day at 08:00 UTC, from master's head:
   initramfs and volume label for 7 days, for `os/check-iso.sh` in the lab, and the boot check's
   serial logs, reads and screendumps.
 - `.github/release.sh` holds the workflow's steps: the version, the packing, the check of an
-  archive unpacked with no install and no checkout, the notes, and the choice of the nightlies to
-  delete. Run `.github/release.sh` with no arguments for its usage.
+  archive unpacked with no install and no checkout (on Linux, that its programs load and need no
+  newer glibc; everywhere, that its guest files are the bytes its reims-ctl embeds), the notes,
+  and the choice of the nightlies to delete. Run `.github/release.sh` with no arguments for its
+  usage.
 - A push that changes the workflow, `release.sh`, `os/`, `scripts/install-ctl.sh` (each
   platform's build) or `scripts/install.ps1` (which runs it on a user's Windows), on any branch but
   master, runs it all as a test, making no release and no tag and deleting nothing: it prints what
@@ -248,7 +262,10 @@ out at syslinux's prompt (`modprobe.blacklist=bochs`) so that only the video BIO
 can give a DRM card. It reads the guest over its serial console: the default entry's command
 line, nouveau not loaded and refused by the kernel, and the session's sway; the safe graphics
 entry's command line, its DRM card on simpledrm, and the session's sway; the BIOS entry's command
-line, nouveau not loaded and refused, its DRM card on simpledrm, and the session's sway. A UEFI
+line, nouveau not loaded and refused, its DRM card on simpledrm, and the session's sway. Each boot
+that read its guest ends by the guest's own power-off: `sudo -n systemctl poweroff` in its shell,
+then QMP's `SHUTDOWN` event with the reason `guest-shutdown` within 60 s, which fails the entry
+otherwise; QEMU is quit only after that ([lessons.md](lessons.md)). A UEFI
 boot whose serial console holds nothing past OVMF's line for starting systemd-boot, that line or
 none, and has not grown for 60 s, is booted once more with new UEFI variables: OVMF stalled after
 its screen set-up on a release's runner, and on the same QEMU and OVMF in the lab with a vCPU
@@ -260,9 +277,9 @@ just built, with that install's own UEFI firmware and SeaBIOS, rather than on Ar
 qemu-system-x86 11.1.4-1 with edk2-ovmf 202611-1 stalls in OVMF on about one UEFI boot in six
 until a QMP command wakes it. The check reads QEMU's own log of the serial console from the VM's
 start, not the script's socket, which gets only what the VM writes while it is connected;
-`os/check-boot-test.py` tests it. These entries have not been booted on a machine with an NVIDIA
-card: the release job and the lab (`os/check-iso.sh`, `os/check-boot.sh`) boot the ISO in VMs
-alone.
+`os/check-boot-test.py` tests it and the power-off. These entries have not been booted on a
+machine with an NVIDIA card: the release job and the lab (`os/check-iso.sh`, `os/check-boot.sh`)
+boot the ISO in VMs alone.
 
 ### NVIDIA's drivers on Reims OS
 

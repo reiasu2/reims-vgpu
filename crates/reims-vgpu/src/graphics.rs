@@ -6860,6 +6860,10 @@ impl Screen for SharedScreen {
         self.screen.fixed_rate()
     }
 
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        self.screen.shape_step()
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         let (offset, span) = scanout.map(|s| (s.offset, s.span())).unzip();
         let (span, at) = (span.unwrap_or(0), trail::Held::at(None, offset));
@@ -6958,6 +6962,10 @@ impl Screen for ScreenSlot {
         self.state.lock().screen.fixed_rate()
     }
 
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        self.state.lock().screen.shape_step()
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         self.state.lock().screen.scanout(scanout);
     }
@@ -7026,7 +7034,16 @@ impl WindowScreen {
         shown: &Arc<Shown>,
     ) -> (WindowLink, WindowScreen) {
         config.keeps_its_size = true;
-        let first = config.mode.unwrap_or((1920, 1080));
+        // A window that keeps a shape opens at whole steps of it: inside the size it is given,
+        // else at the shape's own (`geometry::Shape::opening`).
+        let first = match config.shape {
+            Some(shape) => {
+                let (w, h) = shape.opening(config.mode);
+                let side = |v: u64| u16::try_from(v).unwrap_or(u16::MAX);
+                (side(w), side(h))
+            }
+            None => config.mode.unwrap_or((1920, 1080)),
+        };
         let window = Window::new(config, port, reims_vgpu_window::handle::title(port));
         window.offered_mode(first.0, first.1);
         let shown = Arc::clone(shown);
@@ -7140,7 +7157,9 @@ fn hz_to_mhz(hz: f64) -> u32 {
 
 impl Screen for WindowScreen {
     /// The window's size in pixels as last drawn into, else the mode it opened for, its width
-    /// rounded down to a multiple of 16 and its height to even ([`geometry::offered_mode`]), at
+    /// rounded down to a multiple of 16 and its height to even ([`geometry::offered_mode`]), or
+    /// for a window that keeps a shape the largest whole steps of it inside that size
+    /// ([`geometry::offered_mode_shaped`]: the whole window where the window is whole steps), at
     /// its host screen's rate (for a borderless window, the screen it fills now), with the
     /// backing scale it was last drawn at (none before its first draw): the display's first
     /// mode, which its smaller modes follow.
@@ -7158,7 +7177,10 @@ impl Screen for WindowScreen {
         } else {
             drawn.map_or_else(|| offered.unwrap_or((1920, 1080)), |d| d.pixels)
         };
-        let (width, height) = geometry::offered_mode(raw);
+        let (width, height) = match self.window.shape() {
+            Some(shape) => geometry::offered_mode_shaped(raw, shape),
+            None => geometry::offered_mode(raw),
+        };
         let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
         let clamped_w = clamp(width);
         let clamped_h = clamp(height);
@@ -7192,6 +7214,13 @@ impl Screen for WindowScreen {
     /// borderless: the display offers every size at it alone, at most the screen's rate.
     fn fixed_rate(&self) -> Option<u32> {
         reims_vgpu_window::env::settings().refresh_mhz
+    }
+
+    /// The step of the shape the window keeps, where it keeps one (`WindowConfig::shape`): the
+    /// display then offers whole numbers of steps alone, so every mode is of the shape.
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.window.shape()?.step();
+        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
     }
 
     /// The window takes the scanout's size as the guest's mode, and draws it.
