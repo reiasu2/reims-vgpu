@@ -63,7 +63,7 @@ struct RgfxBlockShape {
 
 RgfxBlockShape rgfxBlockShapeOf(MTLPixelFormat f)
 {
-	switch (f) {
+	switch (static_cast<NSUInteger>(f)) {
 	case MTLPixelFormatA8Unorm:
 	case MTLPixelFormatR8Unorm:
 	case MTLPixelFormatR8Unorm_sRGB:
@@ -106,6 +106,7 @@ RgfxBlockShape rgfxBlockShapeOf(MTLPixelFormat f)
 	case MTLPixelFormatRGBA8Sint:
 	case MTLPixelFormatBGRA8Unorm:
 	case MTLPixelFormatBGRA8Unorm_sRGB:
+	case 84: // ARGB8Unorm
 	case MTLPixelFormatRGB10A2Unorm:
 	case MTLPixelFormatRGB10A2Uint:
 	case MTLPixelFormatRG11B10Float:
@@ -2440,8 +2441,8 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 // the length, at the cost of a blit the call waits for, for the bytes past the length alone.
 // A no-copy buffer's bytes past its length are the app's own memory, which Metal's CPU paths
 // reach in place on all three, each dying of SIGBUS where the app's mapping ends: the bundle
-// copies them in place too, so a copy past the mapping's end faults as Metal's does, while the
-// GPU's paths there use the host's tail.
+// copies them in place too, except on a zero-row-stride upload, which uses the host's tail for
+// bytes past the declared length. The GPU's paths there use the host's tail.
 //
 // Over a Managed buffer, Metal's replaceRegion: reaches the GPU's next read of the texture with
 // no didModifyRange: of the app's (measured on the AMD 5300M, whose Managed buffers are two
@@ -2683,6 +2684,17 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	uint64_t width = std::max<uint64_t>(1, _desc.width >> level);
 	uint64_t height = std::max<uint64_t>(1, _desc.height >> level);
 	uint64_t depth = std::max<uint64_t>(1, _desc.depth >> level);
+	const bool zeroRowUpload = bytesPerRow == 0 && !toBytes;
+	if (bytesPerRow == 0 && shape.rows == 1 && shape.images == 1) {
+		const MTLTextureType type = self.textureType;
+		// Upload staging holds one sample per texel and its blit selects no depth/stencil plane.
+		if (toBytes ? type == MTLTextureType1D || type == MTLTextureType1DArray
+		            : self.sampleCount == 1 && type != MTLTextureType2DMultisample &&
+		                  type != MTLTextureType2DMultisampleArray &&
+		                  self.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 &&
+		                  self.pixelFormat != MTLPixelFormatDepth24Unorm_Stencil8)
+			bytesPerRow = shape.rowBytes;
+	}
 	uint64_t imageBytes = shape.images > 1 ? bytesPerImage : bytesPerRow * shape.rows;
 	if (level >= std::max<uint32_t>(1, _desc.mipmap_level_count) ||
 	    region.origin.x + region.size.width > width ||
@@ -2711,15 +2723,15 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 			return;
 		}
 		// The region's first byte in the buffer, and each row's bytes there that lie inside the
-		// buffer's length, which the CPU copies in place, every byte of a no-copy buffer's among
-		// them (above). Rows from `past` on run past the length; their bytes past it are the
+		// buffer's length, which the CPU copies in place (the no-copy exception is described
+		// above). Rows from `past` on run past the length; their bytes past it are the
 		// host's tail's, which a blit reaches (above). Every row after the first of those lies
 		// wholly past the length, as rows are no closer together than their bytes.
 		const uint64_t first = _bufferOffset + slice * [self rgfxBufferSlicePitch] +
 		                       region.origin.y / b.height * _bufferBytesPerRow +
 		                       region.origin.x / b.width * b.bytes;
 		const uint64_t length = [_buffer length];
-		const bool overCaller = [_buffer isKindOfClass:[RgfxBuffer class]] &&
+		const bool overCaller = !zeroRowUpload && [_buffer isKindOfClass:[RgfxBuffer class]] &&
 		                        [(RgfxBuffer *)_buffer rgfxOverCallerBytes];
 		auto inside = [&](uint64_t r) -> uint64_t {
 			const uint64_t start = first + r * _bufferBytesPerRow;
