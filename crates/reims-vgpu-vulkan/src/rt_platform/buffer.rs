@@ -6687,6 +6687,7 @@ mod tests {
             device
                 .new_buffer(BufferDesc {
                     length: 256,
+                    pin_block: Some(block.id.get()),
                     ..pinned(pin, 0, None)
                 })
                 .unwrap()
