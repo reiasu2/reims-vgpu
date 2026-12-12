@@ -110,10 +110,55 @@ pub struct Secrets {
     pub nvram: Nvram,
 }
 
+fn open_restore_lock(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "restore lock is a reparse point"
+        );
+        ensure!(!metadata.is_dir(), "restore lock is a directory");
+    }
+    Ok(file)
+}
+
 /// Runs a restore. `events` hears its steps; setting `cancel` stops it between steps. On
 /// success the VM's files are in `r.dir`; otherwise none of them is.
 pub fn run(r: &Restore, events: &mut dyn FnMut(Event), cancel: &AtomicBool) -> Result<Restored> {
     let step = |events: &mut dyn FnMut(Event), s: &str| events(Event::Step(s.to_owned()));
+
+    // Keep the lock file between restores: unlinking it lets another writer lock a new file.
+    let lock_path = r.dir.join(".reims-restore.lock");
+    let lock = open_restore_lock(&lock_path)
+        .with_context(|| format!("open restore lock {}", lock_path.display()))?;
+    ensure!(
+        crate::download::try_lock_let_go(&lock)
+            .with_context(|| format!("lock {}", lock_path.display()))?,
+        "another restore is using {}: wait for it to finish or choose another VM directory",
+        r.dir.display()
+    );
 
     step(events, "Reading the IPSW");
     let ipsw = Ipsw::open(&r.ipsw)?;
