@@ -287,6 +287,114 @@ fn optp(p: &Path) -> String {
 }
 
 pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
+    invocation_with_args(vm, ctx, None)
+}
+
+/// QEMU options that consume the following argv element as their value (`HAS_ARG` in
+/// `qemu-options.hx`), excluding `incoming` and `pidfile` which are handled explicitly.
+const QEMU_OPTIONS_WITH_ARG: &[&str] = &[
+    "D",
+    "L",
+    "M",
+    "accel",
+    "acpitable",
+    "action",
+    "add-fd",
+    "append",
+    "audio",
+    "audiodev",
+    "bios",
+    "blockdev",
+    "boot",
+    "cdrom",
+    "chardev",
+    "compat",
+    "cpu",
+    "d",
+    "debugcon",
+    "device",
+    "dfilter",
+    "display",
+    "drive",
+    "dtb",
+    "dump-vmstate",
+    "echr",
+    "fda",
+    "fdb",
+    "fsdev",
+    "fw_cfg",
+    "g",
+    "gdb",
+    "global",
+    "hda",
+    "hdb",
+    "hdc",
+    "hdd",
+    "icount",
+    "initrd",
+    "iscsi",
+    "k",
+    "kernel",
+    "loadvm",
+    "m",
+    "machine",
+    "mem-path",
+    "mon",
+    "monitor",
+    "msg",
+    "mtdblock",
+    "name",
+    "net",
+    "netdev",
+    "nic",
+    "numa",
+    "object",
+    "option-rom",
+    "overcommit",
+    "parallel",
+    "pflash",
+    "plugin",
+    "prom-env",
+    "qmp",
+    "qmp-pretty",
+    "qtest",
+    "qtest-log",
+    "readconfig",
+    "rtc",
+    "run-with",
+    "sandbox",
+    "sd",
+    "seed",
+    "semihosting-config",
+    "serial",
+    "set",
+    "shim",
+    "smbios",
+    "smp",
+    "spice",
+    "tpmdev",
+    "trace",
+    "usbdevice",
+    "uuid",
+    "vga",
+    "virtfs",
+    "vnc",
+    "watchdog-action",
+    "xen-domid",
+];
+
+fn qemu_option(arg: &str) -> Option<(&str, Option<&str>)> {
+    let rest = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(match rest.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (rest, None),
+    })
+}
+
+pub fn invocation_with_args(vm: &Vm, ctx: &Ctx, incoming: Option<&[String]>) -> Result<Invocation> {
     let c = &vm.config;
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
@@ -296,7 +404,36 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
         Profile::VmappleArm64 => vmapple(vm, ctx, &mut a)?,
     }
     common(vm, ctx, &mut a)?;
-    a.extend(c.extra_args.iter().cloned());
+    if let Some(extra) = incoming {
+        let mut args = extra.iter();
+        while let Some(arg) = args.next() {
+            match qemu_option(arg) {
+                Some(("incoming", inline_value)) => {
+                    let value = inline_value.or_else(|| args.next().map(String::as_str));
+                    if value != Some("defer") {
+                        bail!(
+                            "conflicting incoming transport in extra arguments: expected defer, got {}",
+                            value.unwrap_or("no value")
+                        );
+                    }
+                }
+                Some(("pidfile", _)) => {
+                    bail!("-pidfile cannot be overridden on an incoming start");
+                }
+                Some((name, None)) if QEMU_OPTIONS_WITH_ARG.binary_search(&name).is_ok() => {
+                    let Some(value) = args.next() else {
+                        bail!("extra QEMU option {arg} requires a value");
+                    };
+                    a.push(arg.clone());
+                    a.push(value.clone());
+                }
+                _ => a.push(arg.clone()),
+            }
+        }
+        a.extend(["-incoming".to_string(), "defer".to_string()]);
+    } else {
+        a.extend(c.extra_args.iter().cloned());
+    }
 
     let mut env = Vec::new();
     let mut unset = vec!["REIMS_VGPU_WINDOW".to_string()];
@@ -1072,7 +1209,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn q35_vm() -> Vm {
+    pub(crate) fn q35_vm() -> Vm {
         Vm {
             dir: "/vms/t".into(),
             config: VmConfig {
@@ -1140,6 +1277,120 @@ pub(crate) mod tests {
             graphics_rom: "/d/firmware/ReimsGraphics-0123456789abcdef.rom".into(),
             arm64: None,
         }
+    }
+
+    #[test]
+    fn incoming_keeps_other_arguments_and_waits_for_one_deferred_migration() {
+        let mut vm = q35_vm();
+        let ctx = ctx(linux());
+        let base = invocation(&vm, &ctx).unwrap();
+        vm.config.extra_args = ["-no-reboot", "--incoming=defer"].map(String::from).into();
+        let cold = invocation(&vm, &ctx).unwrap();
+        assert_eq!(&cold.args[base.args.len()..], vm.config.extra_args);
+
+        let extra = [
+            "-incoming",
+            "defer",
+            "-drive",
+            "file=/a b",
+            "--incoming",
+            "defer",
+            "-incoming=defer",
+            "-no-reboot",
+            "--incoming=defer",
+        ]
+        .map(String::from);
+        for (given, tail) in [
+            (
+                extra.as_slice(),
+                vec!["-drive", "file=/a b", "-no-reboot", "-incoming", "defer"],
+            ),
+            (
+                vm.config.extra_args.as_slice(),
+                vec!["-no-reboot", "-incoming", "defer"],
+            ),
+            (&[], vec!["-incoming", "defer"]),
+        ] {
+            let mut expected = base.clone();
+            expected.args.extend(tail.into_iter().map(String::from));
+            assert_eq!(
+                invocation_with_args(&vm, &ctx, Some(given)).unwrap(),
+                expected
+            );
+        }
+        for bad in [
+            vec!["-incoming=tcp:host:4444"],
+            vec!["--incoming="],
+            vec!["-incoming", "file:state"],
+            vec!["--incoming", "tcp:host:4444"],
+            vec!["-incoming"],
+            vec!["--incoming"],
+        ] {
+            let args: Vec<_> = bad.into_iter().map(String::from).collect();
+            let error = invocation_with_args(&vm, &ctx, Some(&args)).unwrap_err();
+            assert!(
+                error.to_string().contains("conflicting incoming transport"),
+                "{error}"
+            );
+        }
+        assert!(QEMU_OPTIONS_WITH_ARG.windows(2).all(|w| w[0] < w[1]));
+        for (given, tail) in [
+            (
+                vec!["-L", "-incoming", "-no-reboot"],
+                vec!["-L", "-incoming", "-no-reboot", "-incoming", "defer"],
+            ),
+            (
+                vec!["-L", "--incoming=defer"],
+                vec!["-L", "--incoming=defer", "-incoming", "defer"],
+            ),
+            (
+                vec![
+                    "-L",
+                    "-pidfile",
+                    "-qmp",
+                    "unix:/tmp/user.qmp,server=on,wait=off",
+                ],
+                vec![
+                    "-L",
+                    "-pidfile",
+                    "-qmp",
+                    "unix:/tmp/user.qmp,server=on,wait=off",
+                    "-incoming",
+                    "defer",
+                ],
+            ),
+        ] {
+            let args: Vec<_> = given.into_iter().map(String::from).collect();
+            let mut expected = base.clone();
+            expected.args.extend(tail.into_iter().map(String::from));
+            assert_eq!(
+                invocation_with_args(&vm, &ctx, Some(&args)).unwrap(),
+                expected
+            );
+        }
+        for bad_pidfile in [
+            vec!["-pidfile", "vm.toml"],
+            vec!["--pidfile", "alternate.pid"],
+            vec!["-pidfile=vm.toml"],
+            vec!["--pidfile=alternate.pid"],
+            vec!["-pidfile"],
+            vec!["-no-reboot", "-pidfile", "vm.toml"],
+        ] {
+            let args: Vec<_> = bad_pidfile.into_iter().map(String::from).collect();
+            let error = invocation_with_args(&vm, &ctx, Some(&args)).unwrap_err();
+            assert!(error.to_string().contains("-pidfile"), "{error}");
+        }
+        for dangling in [
+            vec!["-L"],
+            vec!["--L"],
+            vec!["-D"],
+            vec!["-no-reboot", "-dump-vmstate"],
+        ] {
+            let args: Vec<_> = dangling.into_iter().map(String::from).collect();
+            let error = invocation_with_args(&vm, &ctx, Some(&args)).unwrap_err();
+            assert!(error.to_string().contains("requires a value"), "{error}");
+        }
+        assert_eq!(invocation(&vm, &ctx).unwrap(), cold);
     }
 
     fn arm64_vm() -> Vm {

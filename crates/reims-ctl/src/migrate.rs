@@ -673,6 +673,102 @@ mod tests {
         env.set("REIMS_CTL_UTIL", &util);
     }
 
+    #[test]
+    fn incoming_start_and_inspection_leave_pending_opencore_migration_for_cold_start() {
+        use clap::Parser;
+        let env = crate::testenv::Env::new("incoming-migration");
+        let dir = env.root.join("old");
+        vm(&dir, "q35-x86_64", Some("vmware-svga"), &entry("Lilu.kext"));
+        let config = dir.join(CONFIG_FILE);
+        let mut settings = std::fs::read_to_string(&config).unwrap();
+        settings.push_str("\n# keep this comment with my disk settings\n");
+        std::fs::write(&config, settings).unwrap();
+        let image = dir.join("opencore.img");
+        let made = env.root.join("made.img");
+        std::fs::write(&made, qcow2(&oc_image(plist("").as_bytes()))).unwrap();
+        let args = env.root.join("util.args");
+        util(&env, &made, &args, false);
+        let mut reg = Registry::default();
+        reg.add("old", &dir).unwrap();
+        let arm = env.root.join("arm");
+        std::fs::create_dir(&arm).unwrap();
+        let arm_config = arm.join(CONFIG_FILE);
+        std::fs::write(&arm_config, "name = 'arm'\nprofile = 'vmapple-arm64'\ncpus = 2\nmemory_mib = 4096\ndisk = 'disk.img'\n[vmapple]\naux = 'aux.img'\necid = 1\n").unwrap();
+        reg.add("arm", &arm).unwrap();
+        reg.save().unwrap();
+        save(&State {
+            done: 3,
+            deferred: vec![],
+        })
+        .unwrap();
+
+        let run = |argv: &[&str]| crate::cli::main(crate::cli::Cli::try_parse_from(argv).unwrap());
+        let files = [config.clone(), image.clone(), arm_config, state_file()];
+        let snapshot = || {
+            files.each_ref().map(|p| {
+                (
+                    std::fs::read(p).unwrap(),
+                    p.metadata().unwrap().modified().unwrap(),
+                )
+            })
+        };
+        let before = snapshot();
+        let unchanged = || {
+            assert_eq!(snapshot(), before);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            assert_eq!(std::fs::read_dir(&arm).unwrap().count(), 1);
+            assert!(!args.exists());
+            assert!(!paths::config_dir().join("migrations.lock").exists());
+        };
+        let error = run(&["ctl", "start", "arm", "--incoming"]).unwrap_err();
+        assert_eq!(error.to_string(), "--incoming requires a q35-x86_64 VM");
+        unchanged();
+        let error = run(&["ctl", "start", "old", "--incoming", "--extra-args='"]).unwrap_err();
+        assert!(error.to_string().contains("unbalanced quotes"));
+        unchanged();
+        // No system disk: the start reaches preflight without launching a guest.
+        let error = run(&["ctl", "start", "old", "--incoming"]).unwrap_err();
+        let expected = if crate::host::Profile::supported_on(crate::host::Host::current())
+            .contains(&Profile::Q35X86_64)
+        {
+            "is missing"
+        } else {
+            crate::host::UNSUPPORTED
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        unchanged();
+        env.set("REIMS_CTL_INSPECT_ONLY", "1");
+        for cmd in [
+            &["ctl", "show", "old"][..],
+            &["ctl", "list"],
+            &["ctl", "list", "--json"],
+        ] {
+            assert_eq!(run(cmd).unwrap(), 0);
+            unchanged();
+        }
+        let error = run(&["ctl", "start", "old"]).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(load().unwrap().done, CURRENT);
+        assert_eq!(
+            std::fs::read(backup_of(&image, 4).unwrap()).unwrap(),
+            before[1].0
+        );
+        assert!(args.is_file());
+        let q = Vm::load(&dir).unwrap().config.q35.unwrap();
+        assert_eq!(q.disk_controller, Some(crate::vm::DiskController::Nvme));
+        assert_ne!(q.opencore, Path::new("opencore.img"));
+        assert!(dir.join(q.opencore).is_file());
+        // Only the literal "1" suppresses a query's pending migrations.
+        save(&State {
+            done: CURRENT - 1,
+            deferred: vec![],
+        })
+        .unwrap();
+        env.set("REIMS_CTL_INSPECT_ONLY", "01");
+        assert_eq!(run(&["ctl", "list"]).unwrap(), 0);
+        assert_eq!(load().unwrap().done, CURRENT);
+    }
+
     /// The migrations' save over a record this build can't read, as one that isn't UTF-8 or that
     /// its mode keeps from the user, is refused, naming the file, and leaves the file byte for
     /// byte.

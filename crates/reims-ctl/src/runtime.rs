@@ -1852,13 +1852,14 @@ fn driver_now(
 }
 
 /// `vm`'s GPU's driver where the host has it now ([`driver_now`]), at its start: one that moved
-/// is saved in its settings, and said to `progress`; a GPU no manifest offers now, or a manifest
-/// given by its path alone that is gone, ends the start with [`driver_now`]'s error, before
-/// QEMU's loader can fail on it.
+/// is saved in its settings where `persist`, and said to `progress`; a GPU no manifest offers
+/// now, or a manifest given by its path alone that is gone, ends the start with [`driver_now`]'s
+/// error before QEMU's loader can fail on it.
 fn refind_gpu(
     vm: &mut Vm,
     host: Host,
     probes: &dyn Fn() -> Vec<Vec<crate::gpu::GpuInfo>>,
+    persist: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let Some(now) = driver_now(vm, host, probes)? else {
@@ -1874,13 +1875,21 @@ fn refind_gpu(
     } else {
         "is gone"
     };
+    let action = if persist {
+        "saved in its settings"
+    } else {
+        "used for this start"
+    };
     progress(&format!(
-        "the driver of its GPU, {name}, is {} now ({} {was}): saved in its settings",
+        "the driver of its GPU, {name}, is {} now ({} {was}): {action}",
         now.display(),
         file.display()
     ));
     vm.config.gpu.driver_file = Some(now);
-    vm.save()
+    if persist {
+        vm.save()?;
+    }
+    Ok(())
 }
 
 /// Starts the VM, and returns QEMU's pid once QMP answers; headless, with no window, where
@@ -1890,6 +1899,16 @@ pub fn start(
     vm: &Vm,
     host: Host,
     headless: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Started> {
+    start_with_args(vm, host, headless, None, progress)
+}
+
+pub fn start_with_args(
+    vm: &Vm,
+    host: Host,
+    headless: bool,
+    incoming: Option<&[String]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Started> {
     // An interface left open across an update would give the VM its own build's kexts and ROM,
@@ -1907,9 +1926,14 @@ pub fn start(
         );
     }
     preflight(vm, host)?;
-    // Its GPU's driver where the host has it now, saved where it moved.
     let mut found = vm.clone();
-    refind_gpu(&mut found, host, &crate::gpu::probes, progress)?;
+    refind_gpu(
+        &mut found,
+        host,
+        &crate::gpu::probes,
+        incoming.is_none(),
+        progress,
+    )?;
     let vm = &found;
     if vm.config.profile == Profile::VmappleArm64 {
         crate::ambrosia::image()?;
@@ -1919,7 +1943,7 @@ pub fn start(
         headless,
         ..context(vm, host)?
     };
-    let inv = qemu::invocation(vm, &ctx)?;
+    let inv = qemu::invocation_with_args(vm, &ctx, incoming)?;
     let manager = UserManager::current();
     let launch = launch(vm.name(), manager);
     if let Launch::Scope(unit) = &launch {
@@ -3267,11 +3291,27 @@ mod tests {
         std::fs::write(&new, "{}").unwrap();
         let (mut vm, windows) = vm_with_driver(&env, Some("Intel(R) UHD Graphics 630"), &old);
         let mut said = Vec::new();
+        let config = vm.dir.join(crate::vm::CONFIG_FILE);
+        let original = std::fs::read(&config).unwrap();
+        let modified = config.metadata().unwrap().modified().unwrap();
+        let mut incoming = vm.clone();
+        refind_gpu(
+            &mut incoming,
+            windows,
+            &|| vec![vec![intel(&new)]],
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(incoming.config.gpu.driver_file.as_ref(), Some(&new));
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+        assert_eq!(config.metadata().unwrap().modified().unwrap(), modified);
         let new_ = new.clone();
         refind_gpu(
             &mut vm,
             windows,
             &move || vec![vec![intel(&new_)]],
+            true,
             &mut |s| said.push(s.to_string()),
         )
         .unwrap();
@@ -3299,6 +3339,7 @@ mod tests {
             &mut vm,
             windows,
             &move || vec![vec![intel(&new_)]],
+            true,
             &mut |s| again.push(s.to_string()),
         )
         .unwrap();
@@ -3317,7 +3358,7 @@ mod tests {
             .join("DriverStore/iigd_dch.inf_amd64_0a1b2c3d/igvk64.json");
         let (mut vm, windows) = vm_with_driver(&env, Some("Intel(R) UHD Graphics 630"), &old);
         let saved = std::fs::read(vm.dir.join(crate::vm::CONFIG_FILE)).unwrap();
-        let e = refind_gpu(&mut vm, windows, &Vec::new, &mut |_| {})
+        let e = refind_gpu(&mut vm, windows, &Vec::new, true, &mut |_| {})
             .unwrap_err()
             .to_string();
         assert!(
@@ -3337,6 +3378,7 @@ mod tests {
             &mut typed,
             windows,
             &|| panic!("nothing to look for"),
+            true,
             &mut |_| {},
         )
         .unwrap_err()
