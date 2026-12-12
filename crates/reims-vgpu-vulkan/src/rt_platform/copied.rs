@@ -2608,15 +2608,18 @@ mod tests {
             let (closing, joined) = mpsc::channel();
             let (resume, paused) = mpsc::channel();
             let (finished, done) = mpsc::channel();
-            let thread = std::thread::spawn(move || {
-                let job = next.recv().unwrap();
-                accepted.send(()).unwrap();
-                assert!(next.recv().is_err()); // close has dropped the sender and must join us.
-                closing.send(()).unwrap();
-                paused.recv().unwrap();
-                job.copy_bytes(job.split()..job.len);
-                finished.send(()).unwrap();
-            });
+            let thread = std::thread::Builder::new()
+                .name("copy-reset-test".into())
+                .spawn(move || {
+                    let job = next.recv().unwrap();
+                    accepted.send(()).unwrap();
+                    assert!(next.recv().is_err()); // close has dropped the sender and must join us.
+                    closing.send(()).unwrap();
+                    paused.recv().unwrap();
+                    job.copy_bytes(job.split()..job.len);
+                    finished.send(()).unwrap();
+                })
+                .unwrap();
             jobs.send(frame).unwrap();
             *worker.0.lock() = WorkerState::Running { jobs, done, thread };
             started.recv().unwrap();
@@ -2638,12 +2641,15 @@ mod tests {
                 let (jobs, next) = std::sync::mpsc::channel::<Arc<Copied>>();
                 let (finished, done) = std::sync::mpsc::channel();
                 let next = accepted.then_some(next);
-                let thread = std::thread::spawn(move || {
-                    if let Some(next) = next {
-                        drop(next.recv().unwrap());
-                    }
-                    drop(finished);
-                });
+                let thread = std::thread::Builder::new()
+                    .name("copy-disconnect-test".into())
+                    .spawn(move || {
+                        if let Some(next) = next {
+                            drop(next.recv().unwrap());
+                        }
+                        drop(finished);
+                    })
+                    .unwrap();
                 let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Running {
                     jobs,
                     done,
