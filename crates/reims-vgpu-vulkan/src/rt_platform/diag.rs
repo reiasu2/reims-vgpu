@@ -1800,9 +1800,7 @@ fn slow_variant_line(
     number: u64,
     key: &impl std::fmt::Debug,
     start: rt::VariantStart,
-    began: u64,
-    first_wait: u64,
-    ended: u64,
+    (began, first_wait, ended): (u64, u64, u64),
     waits: u32,
 ) -> Option<String> {
     // variant_makes contains only ended makes, including failed creations.
@@ -2773,9 +2771,7 @@ pub fn write() {
                 make.number,
                 &make.variant,
                 make.start,
-                make.began,
-                make.first_wait,
-                make.ended,
+                (make.began, make.first_wait, make.ended),
                 make.waits,
             ) {
                 let _ = writeln!(out, "{line}");
@@ -4020,9 +4016,7 @@ mod tests {
                 7,
                 &[4, 8, 1],
                 rt::VariantStart::Ahead,
-                100,
-                125,
-                end,
+                (100, 125, end),
                 waits,
             )
         };
@@ -4032,7 +4026,7 @@ mod tests {
                 .ends_with("ended_minus_first_wait_ns=0")
         );
         assert!(
-            slow_variant_line(2, 7, &[4, 8, 1], rt::VariantStart::Ahead, 100, 0, 190, 1)
+            slow_variant_line(2, 7, &[4, 8, 1], rt::VariantStart::Ahead, (100, 0, 190), 1)
                 .unwrap()
                 .ends_with("ended_minus_first_wait_ns=90")
         );

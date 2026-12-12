@@ -394,15 +394,7 @@ impl CopyWorker {
     }
 
     pub(super) fn close(&self) {
-        let mut slot = self.0.lock();
-        if matches!(*slot, WorkerState::Disabled) {
-            return;
-        }
-        let old = std::mem::replace(&mut *slot, WorkerState::Closed);
-        if let WorkerState::Running { jobs, thread, .. } = old {
-            drop(jobs);
-            thread.join().expect("copy worker exited");
-        }
+        self.0.lock().close();
     }
 
     pub(super) fn resume(&self) {
@@ -415,6 +407,17 @@ impl CopyWorker {
 
 #[cfg(windows)]
 impl WorkerState {
+    fn close(&mut self) {
+        if matches!(self, Self::Disabled) {
+            return;
+        }
+        if let Self::Running { jobs, thread, .. } = std::mem::replace(self, Self::Closed) {
+            drop(jobs);
+            // A disconnected worker may have unwound. Join before reusing either mapping.
+            let _ = thread.join();
+        }
+    }
+
     fn copy_locked(&mut self, copied: &Arc<Copied>) -> bool {
         if matches!(self, WorkerState::Idle) {
             let (jobs, next) = std::sync::mpsc::channel::<Arc<Copied>>();
@@ -425,9 +428,9 @@ impl WorkerState {
                     for copied in next {
                         copied.copy_bytes(copied.split()..copied.len);
                         drop(copied);
-                        finished
-                            .send(())
-                            .expect("copy submitter holds the receiver");
+                        if finished.send(()).is_err() {
+                            break;
+                        }
                     }
                 });
             let Ok(thread) = thread else {
@@ -439,9 +442,15 @@ impl WorkerState {
         let WorkerState::Running { jobs, done, .. } = self else {
             return false;
         };
-        jobs.send(Arc::clone(copied)).expect("live copy worker");
+        if jobs.send(Arc::clone(copied)).is_err() {
+            self.close();
+            return false;
+        }
         copied.copy_bytes(0..copied.split());
-        done.recv().expect("copy worker completed its half");
+        if done.recv().is_err() {
+            self.close();
+            return false;
+        }
         true
     }
 }
@@ -621,7 +630,7 @@ pub(super) unsafe fn import(
 ) -> Result<rt::Block, Uncopied> {
     // SAFETY: the caller keeps the pages mapped until release runs.
     let copied = unsafe { import_owned(device, (pages, len), kind, release)? };
-    let block = copied.block().unwrap().clone();
+    let block = copied.block().ok_or(Uncopied::Unmapped)?.clone();
     let entry = Entry {
         copy: Arc::downgrade(&copied),
         fresh: Some(copied),
@@ -646,6 +655,7 @@ unsafe fn import_owned(
     let block =
         (device.rt().take_local_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
     let copy = block.contents.ok_or(Uncopied::Unmapped)?;
+    let id = block.id;
     let cap = block.len.to_usize();
     // SAFETY: the caller's; the block's `cap` bytes from `copy` are rt's mapping of it, 64 KiB
     // aligned and taken for the copy alone, mapped while a handle of it lives, which the copy
@@ -682,10 +692,9 @@ unsafe fn import_owned(
     *copied.release.lock() = Some(release);
     let copied = Arc::new(copied);
     if copied.large.is_some() {
-        LARGE_COPIES.lock().insert(
-            (device.device_id, copied.block().unwrap().id),
-            Arc::downgrade(&copied),
-        );
+        LARGE_COPIES
+            .lock()
+            .insert((device.device_id, id), Arc::downgrade(&copied));
     }
     Ok(copied)
 }
@@ -700,12 +709,8 @@ pub(super) fn large_drops_stats() -> Vec<(usize, rt::BlockId, DropsStats)> {
         .filter_map(|(&key, copy)| Some((key, copy.upgrade()?)))
         .collect();
     live.into_iter()
-        .map(|((device, id), copied)| {
-            (
-                device,
-                id,
-                copied.large.as_ref().unwrap().stats.lock().clone(),
-            )
+        .filter_map(|((device, id), copied)| {
+            Some((device, id, copied.large.as_ref()?.stats.lock().clone()))
         })
         .collect()
 }
@@ -2625,6 +2630,31 @@ mod tests {
                 assert!(pages.iter().all(|word| *word == 0));
             });
             device.reset_ends();
+        }
+
+        #[test]
+        fn disconnected_worker_retries_the_whole_copy_serially() {
+            for accepted in [false, true] {
+                let (jobs, next) = std::sync::mpsc::channel::<Arc<Copied>>();
+                let (finished, done) = std::sync::mpsc::channel();
+                let next = accepted.then_some(next);
+                let thread = std::thread::spawn(move || {
+                    if let Some(next) = next {
+                        drop(next.recv().unwrap());
+                    }
+                    drop(finished);
+                });
+                let worker = Arc::new(CopyWorker(Mutex::new(WorkerState::Running {
+                    jobs,
+                    done,
+                    thread,
+                })));
+                let copied = frame(&worker);
+                read(&copied, Ranges::All);
+                check_bytes(&copied);
+                assert_eq!(stats(&copied).parallel, 0);
+                assert!(matches!(*worker.0.lock(), WorkerState::Closed));
+            }
         }
 
         #[test]
