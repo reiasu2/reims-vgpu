@@ -282,7 +282,7 @@ pub fn of_desc(
             (block, 0, address)
         }
     };
-    if read_only && !super::copied::drops(block.id) {
+    if read_only && !super::copied::drops(device.device_id, block.id) {
         buffer::read_only(SEL);
     }
     let placed = (block, block_address, offset);
@@ -371,8 +371,8 @@ pub fn over_host_memory(
         }
     };
     // A copy just made is the heap's to hold from here (`super::copied::Fresh`).
-    let _fresh = super::copied::Fresh(block.id);
-    if read_only && !super::copied::drops(block.id) {
+    let _fresh = super::copied::Fresh(device.device_id, block.id);
+    if read_only && !super::copied::drops(device.device_id, block.id) {
         buffer::read_only(SEL);
     }
     let placed = (block, block_address, offset);
@@ -410,7 +410,7 @@ fn heap(
         options,
         device: device.clone_ref(),
         purgeable: texture::purgeable_state(),
-        copied: super::copied::of(block.id),
+        copied: super::copied::of(device.device_id, block.id),
         block,
         deallocator: Mutex::new(deallocator),
     })

@@ -1049,7 +1049,13 @@ impl Kept {
             Use::Blitted => false,
             Use::Rendered | Use::BlittedInto => true,
         };
-        self.4.add(texture.copied(), writes);
+        if matches!(how, Use::Blitted) {
+            if let Some(copied) = texture.copied() {
+                self.4.unknown_blit(copied, false);
+            }
+        } else {
+            self.4.add(texture.copied(), writes);
+        }
     }
 
     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
@@ -1600,7 +1606,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                             kept.uses().add_made(&target.made, Use::Rendered);
                         }
                         let blocks = targets.iter().filter_map(|t| t.made.block());
-                        super::copied::store_outs(sel, blocks);
+                        super::copied::store_outs(self.device.device_id, sel, blocks);
                         render_pass_descriptor.note_copies(kept.copies());
                         for tiled in render_pass_descriptor.tiled() {
                             kept.takes().used_tiled(&tiled);

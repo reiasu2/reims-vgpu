@@ -440,17 +440,17 @@ fn copy_bytes(
         super::unbuilt::refusal_detail(sel, &error, Some(&what));
         Stop::Rt(error)
     })?;
-    if buffer.copied().is_some() {
+    if let Some(copied) = buffer.copied() {
         match buffer_image_ranges(texture.rt().descriptor(), size, lies, option) {
             Some(ranges) => used.buffer_ranges(buffer, !into, ranges),
-            None => used.add(buffer.copied(), !into),
+            None => used.unknown_blit(copied, !into),
         }
     }
     Ok(())
 }
 
 /// The buffer bytes of an accepted image copy, excluding padding between rows and images.
-fn buffer_image_ranges(
+pub(super) fn buffer_image_ranges(
     desc: &rt::TextureDescriptor,
     [width, mut height, mut depth]: [u32; 3],
     layout: rt::BufferLayout,
