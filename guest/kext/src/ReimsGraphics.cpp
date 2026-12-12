@@ -6,6 +6,7 @@
 #include "ReimsGraphics.hpp"
 #include "RgfxAccelerator.hpp"
 #include "RgfxAnswerLook.hpp"
+#include "RgfxApertureRange.hpp"
 #include "RgfxBootConsole.hpp"
 #include "RgfxCompletionArm.hpp"
 #include "RgfxControlRing.hpp"
@@ -1609,15 +1610,6 @@ RgfxRoom ReimsGraphics::scanoutRoom() const
 	                       displayConnectTaken);
 }
 
-IODeviceMemory *ReimsGraphics::roomMemory(UInt64 offset, UInt64 length) const
-{
-	if (offset >= RGFX_SCANOUTS_OFFSET)
-		return scanouts ? IODeviceMemory::withSubRange(scanouts, offset - RGFX_SCANOUTS_OFFSET,
-		                                               length)
-		                : nullptr;
-	return region ? IODeviceMemory::withSubRange(region, offset, length) : nullptr;
-}
-
 IOMemoryMap *ReimsGraphics::mapRoom(UInt64 offset, UInt64 length) const
 {
 	const bool tail = offset >= RGFX_SCANOUTS_OFFSET;
@@ -2392,6 +2384,10 @@ void ReimsGraphics::teardown()
 
 void ReimsGraphics::releaseMappings()
 {
+#if defined(__x86_64__)
+	OSSafeReleaseNULL(apertureBacking);
+	OSSafeReleaseNULL(vramRange);
+#endif
 	OSSafeReleaseNULL(cursorMap);
 	OSSafeReleaseNULL(controlDataMap);
 	OSSafeReleaseNULL(ringMap);
@@ -2809,9 +2805,34 @@ IOReturn ReimsGraphics::enableController()
 	return r;
 }
 
+IODeviceMemory *ReimsGraphics::roomMemory(IODeviceMemory *&cache)
+{
+	IODeviceMemory *memory = __atomic_load_n(&cache, __ATOMIC_ACQUIRE);
+	if (memory)
+		return memory;
+	const RgfxRoom own = scanoutRoom();
+	const RgfxApertureRange range = {own, own.length};
+	IODeviceMemory *bar = range.inBar5() ? scanouts : region;
+	if (!bar || !range.fitsBar(bar->getLength()))
+		return nullptr;
+	IOByteCount available = 0;
+	const addr64_t phys =
+	    bar->getPhysicalSegment(range.barOffset(), &available, kIOMemoryMapperNone);
+	if (!range.fitsSegment(phys, available))
+		return nullptr;
+	IODeviceMemory *made = IODeviceMemory::withRange(phys, own.length);
+	if (!made)
+		return nullptr;
+	if (__atomic_compare_exchange_n(&cache, &memory, made, false, __ATOMIC_ACQ_REL,
+	                                __ATOMIC_ACQUIRE))
+		return made;
+	made->release();
+	return memory;
+}
+
 IODeviceMemory *ReimsGraphics::getApertureRange(IOPixelAperture aperture)
 {
-	if (aperture != kIOFBSystemAperture || !region)
+	if (aperture != kIOFBSystemAperture || !region || !stateLock)
 		return nullptr;
 	Mode m;
 	IOLockLock(stateLock);
@@ -2822,7 +2843,11 @@ IODeviceMemory *ReimsGraphics::getApertureRange(IOPixelAperture aperture)
 		return nullptr;
 	UInt64 length = round_page_64(static_cast<UInt64>(strideFor(m.width)) * m.height);
 	FBTRACE(8, "getApertureRange: %ux%u, 0x%llx bytes", m.width, m.height, length);
-	return roomMemory(scanoutRoom().offset, length);
+	IODeviceMemory *backing = roomMemory(apertureBacking);
+	if (!backing || !length || length > backing->getLength())
+		return nullptr;
+	// Every mode forwards mapping lookups to this framebuffer's aperture backing.
+	return IODeviceMemory::withSubRange(backing, 0, length);
 }
 
 // The scanout's room. IOFramebuffer maps it into the task that asks for it on a user client (its
@@ -2856,8 +2881,12 @@ IODeviceMemory *ReimsGraphics::getVRAMRange()
 		      given ? "goes to the scanout's owner" : "is refused to", caller.name, caller.pid);
 	if (!given)
 		return nullptr;
-	const RgfxRoom own = scanoutRoom();
-	return roomMemory(own.offset, own.length);
+	// Unmap asks for this range again and looks for the mapping on the same descriptor.
+	IODeviceMemory *memory = roomMemory(vramRange);
+	if (!memory)
+		return nullptr;
+	memory->retain();
+	return memory;
 }
 
 // IOFramebuffer's setup for the current mode: the thread that runs it is marked while it runs, so

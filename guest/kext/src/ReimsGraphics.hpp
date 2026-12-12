@@ -617,10 +617,13 @@ private:
 	// This framebuffer's display's scanout room (rgfxDisplayRoom), and its length.
 	RgfxRoom scanoutRoom() const;
 	UInt64 scanoutLimit() const;
-	// The memory of the `length` bytes of a scanout room at region offset `offset`: BAR 2's, or
-	// BAR 5's from RGFX_SCANOUTS_OFFSET (rgfxDisplayRoom); and a kernel mapping of them,
-	// write-back. Null where the framebuffer has no such memory.
-	IODeviceMemory *roomMemory(UInt64 offset, UInt64 length) const;
+#if defined(__x86_64__)
+	// Borrow the cached whole-room descriptor. Each cache owns a separate VM object.
+	IODeviceMemory *roomMemory(IODeviceMemory *&cache);
+	IODeviceMemory *apertureBacking;
+	IODeviceMemory *vramRange;
+#endif
+	// A write-back kernel mapping at the room's region offset (BAR 2 or BAR 5).
 	IOMemoryMap *mapRoom(UInt64 offset, UInt64 length) const;
 	IOReturn setScanout(const Mode &mode);
 	// The boot screen in the scanout, black, once the display first shows a surface (handleEvent).
